@@ -1,0 +1,311 @@
+/// Relational Query Intermediate Representation (RQ IR), SQL Dialects, and Compiler Options.
+namespace prql
+
+/// Target SQL dialect supported by the PRQL compiler.
+@derive(Copy, Eq, Show)
+pub enum Dialect {
+    Generic,
+    Ansi,
+    Postgres,
+    Sqlite,
+    MySql,
+    BigQuery,
+    ClickHouse,
+    DuckDb,
+    MsSql,
+    Snowflake,
+    Redshift,
+}
+
+/// Parse a dialect name (case-insensitive, e.g. `"postgres"`, `"duckdb"`, `"mssql"`).
+pub fn Dialect.from_str(name: str) -> Option<Dialect> {
+    let lo: str = std.text.ascii_lower_str(name)
+    if lo == "generic" {
+        .Some(.Generic)
+    } else if lo == "ansi" {
+        .Some(.Ansi)
+    } else if lo == "postgres" || lo == "postgresql" {
+        .Some(.Postgres)
+    } else if lo == "sqlite" {
+        .Some(.Sqlite)
+    } else if lo == "mysql" {
+        .Some(.MySql)
+    } else if lo == "bigquery" {
+        .Some(.BigQuery)
+    } else if lo == "clickhouse" {
+        .Some(.ClickHouse)
+    } else if lo == "duckdb" {
+        .Some(.DuckDb)
+    } else if lo == "mssql" {
+        .Some(.MsSql)
+    } else if lo == "snowflake" {
+        .Some(.Snowflake)
+    } else if lo == "redshift" {
+        .Some(.Redshift)
+    } else {
+        .None
+    }
+}
+
+/// Canonical lowercase PRQL dialect name (for `target:sql.<name>`).
+pub fn Dialect.name(d: Dialect) -> str {
+    match d {
+        .Generic => "generic",
+        .Ansi => "ansi",
+        .Postgres => "postgres",
+        .Sqlite => "sqlite",
+        .MySql => "mysql",
+        .BigQuery => "bigquery",
+        .ClickHouse => "clickhouse",
+        .DuckDb => "duckdb",
+        .MsSql => "mssql",
+        .Snowflake => "snowflake",
+        .Redshift => "redshift",
+    }
+}
+
+/// Compilation target (SQL with an optional dialect; `None` respects the query header or falls back to `Generic`).
+@derive(Copy, Eq, Show)
+pub enum Target {
+    Sql(Option<Dialect>),
+}
+
+/// Compiler options controlling target SQL dialect, pretty formatting, and compiler signature comment.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub target: Target = .Sql(.None),
+    pub format: bool = true,
+    pub signature_comment: bool = false,
+}
+
+/// Default compiler options (`Target.Sql(.None)`, `format: true`, `signature_comment: false`).
+pub fn Options.default() -> Options {
+    Options {
+        target: .Sql(.None),
+        format: true,
+        signature_comment: false,
+    }
+}
+
+/// Return a copy of `opts` targeting a specific SQL dialect.
+pub fn Options.with_dialect(opts: Options, dialect: Dialect) -> Options {
+    Options {
+        target: .Sql(.Some(dialect)),
+        format: opts.format,
+        signature_comment: opts.signature_comment,
+    }
+}
+
+/// Return a copy of `opts` with multi-line SQL formatting enabled or disabled.
+pub fn Options.with_format(opts: Options, format: bool) -> Options {
+    Options {
+        target: opts.target,
+        format,
+        signature_comment: opts.signature_comment,
+    }
+}
+
+/// Return a copy of `opts` with the trailing PRQL compiler signature comment enabled or disabled.
+pub fn Options.with_signature(opts: Options, signature_comment: bool) -> Options {
+    Options {
+        target: opts.target,
+        format: opts.format,
+        signature_comment,
+    }
+}
+
+/// Sort direction (`ASC` / `DESC`).
+@derive(Copy, Eq, Show)
+pub enum SortDirection {
+    Asc,
+    Desc,
+}
+
+/// Null ordering preference (`NULLS FIRST` / `NULLS LAST`).
+@derive(Copy, Eq, Show)
+pub enum NullsOrder {
+    Default,
+    First,
+    Last,
+}
+
+/// SQL join kind.
+@derive(Copy, Eq, Show)
+pub enum JoinSide {
+    Inner,
+    Left,
+    Right,
+    Full,
+}
+
+/// SQL window frame units (`ROWS` / `RANGE`).
+@derive(Copy, Eq, Show)
+pub enum WindowKind {
+    Rows,
+    Range,
+}
+
+/// SQL window frame boundary.
+@derive(Copy, Eq, Show)
+pub enum RqWindowBound {
+    UnboundedPreceding,
+    Preceding(i64),
+    CurrentRow,
+    Following(i64),
+    UnboundedFollowing,
+}
+
+/// SQL window frame (`ROWS|RANGE BETWEEN start AND end`).
+@derive(Copy, Eq, Show)
+pub struct RqWindowFrame {
+    pub kind: WindowKind,
+    pub start: RqWindowBound,
+    pub end: RqWindowBound,
+}
+
+/// Interpolated part inside an RQ raw SQL `s"..."` expression.
+@derive(Eq, Show)
+pub enum RqInterpItem {
+    Text(str),
+    Expr { expr: Box<RqExpr>, min_prec: u8 },
+}
+
+/// One `WHEN condition THEN value` branch in a SQL `CASE` expression.
+@derive(Eq, Show)
+pub struct RqCaseBranch {
+    pub condition: Box<RqExpr>,
+    pub value: Box<RqExpr>,
+}
+
+/// One item in an `ORDER BY` list.
+@derive(Eq, Show)
+pub struct RqSort {
+    pub expr: RqExpr,
+    pub direction: SortDirection,
+    pub nulls: NullsOrder,
+}
+
+/// Resolved scalar or window expression in the Relational Query IR.
+@derive(Eq, Show)
+pub enum RqExpr {
+    Literal(Literal),
+    Ident { table: Option<str>, column: str },
+    Param(str),
+    Binary { left: Box<RqExpr>, op: BinOp, right: Box<RqExpr> },
+    Unary { op: UnOp, expr: Box<RqExpr> },
+    IsNull { expr: Box<RqExpr>, negated: bool },
+    Between { expr: Box<RqExpr>, low: Box<RqExpr>, high: Box<RqExpr> },
+    InList { expr: Box<RqExpr>, items: Vec<RqExpr>, negated: bool },
+    Case { branches: Vec<RqCaseBranch>, else_expr: Option<Box<RqExpr>> },
+    Cast { expr: Box<RqExpr>, type_name: str },
+    Call { name: str, args: Vec<RqExpr> },
+    Window {
+        expr: Box<RqExpr>,
+        partition_by: Vec<RqExpr>,
+        order_by: Vec<RqSort>,
+        frame: Option<RqWindowFrame>,
+    },
+    SString(Vec<RqInterpItem>),
+    Array(Vec<RqExpr>),
+}
+
+/// One projection item in a SQL `SELECT` list.
+@derive(Eq, Show)
+pub enum RqSelectItem {
+    Wildcard,
+    QualifiedWildcard(str),
+    ExcludeWildcard { table: Option<str>, excluded: Vec<str> },
+    Expr { expr: RqExpr, alias: Option<str> },
+}
+
+/// Source relation referenced in `FROM` or `JOIN`.
+@derive(Eq, Show)
+pub enum RqTableRef {
+    Table { parts: Vec<str>, alias: Option<str> },
+    Subquery { relation: Box<RqRelation>, alias: Option<str> },
+    TableFunc { name: str, args: Vec<RqExpr>, alias: Option<str> },
+    RawSql { items: Vec<RqInterpItem>, alias: Option<str> },
+}
+
+/// A `JOIN` clause attached to an `RqSelect`.
+@derive(Eq, Show)
+pub struct RqJoin {
+    pub side: JoinSide,
+    pub table: RqTableRef,
+    pub condition: RqExpr,
+}
+
+/// A single atomic SQL `SELECT` query block.
+@derive(Eq, Show)
+pub struct RqSelect {
+    pub distinct: bool,
+    pub distinct_on: Vec<RqExpr>,
+    pub projection: Vec<RqSelectItem>,
+    pub from: Option<RqTableRef>,
+    pub joins: Vec<RqJoin>,
+    pub where_clause: Option<RqExpr>,
+    pub group_by: Vec<RqExpr>,
+    pub having: Option<RqExpr>,
+    pub order_by: Vec<RqSort>,
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+/// Create an empty `RqSelect`.
+pub fn RqSelect.empty() -> RqSelect {
+    RqSelect {
+        distinct: false,
+        distinct_on: [],
+        projection: [],
+        from: .None,
+        joins: [],
+        where_clause: .None,
+        group_by: [],
+        having: .None,
+        order_by: [],
+        limit: .None,
+        offset: .None,
+    }
+}
+
+/// Set operation kind (`UNION`, `EXCEPT`, `INTERSECT`).
+@derive(Copy, Eq, Show)
+pub enum RqSetOpKind {
+    Union,
+    Except,
+    Intersect,
+}
+
+/// Relational expression in the RQ IR.
+@derive(Eq, Show)
+pub enum RqRelation {
+    Select(RqSelect),
+    SetOp {
+        op: RqSetOpKind,
+        distinct: bool,
+        left: Box<RqRelation>,
+        right: Box<RqRelation>,
+        order_by: Vec<RqSort>,
+        limit: Option<i64>,
+        offset: Option<i64>,
+    },
+    Values { rows: Vec<Vec<RqSelectItem>> },
+    RawSql(Vec<RqInterpItem>),
+}
+
+/// A Common Table Expression (`WITH [RECURSIVE] name [(cols)] AS (...)`).
+@derive(Eq, Show)
+pub struct RqCte {
+    pub name: str,
+    pub recursive: bool,
+    pub columns: Vec<str>,
+    pub relation: RqRelation,
+}
+
+/// Complete resolved Relational Query ready for SQL code generation.
+@derive(Eq, Show)
+pub struct RqQuery {
+    pub ctes: Vec<RqCte>,
+    pub main: RqRelation,
+    pub target_dialect: Option<Dialect>,
+}

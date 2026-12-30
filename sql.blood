@@ -1,0 +1,1911 @@
+/// Multi-dialect SQL code generator over `RqQuery`, writing directly into a pre-allocated
+/// `std.text.Builder` with dialect-aware identifier quoting, operators, stdlib functions,
+/// date/interval literals, window frames, CTEs (including `WITH RECURSIVE`), and formatting.
+namespace prql
+
+// ---------------------------------------------------------------------------
+// Dialect Feature Queries & SQL Reserved Keyword Detection
+// ---------------------------------------------------------------------------
+
+priv fn dialect_quote_open(d: Dialect) -> u8 {
+    match d {
+        .MySql | .BigQuery | .ClickHouse => '`',
+        .MsSql => '[',
+        _ => '"',
+    }
+}
+
+priv fn dialect_quote_close(d: Dialect) -> u8 {
+    match d {
+        .MySql | .BigQuery | .ClickHouse => '`',
+        .MsSql => ']',
+        _ => '"',
+    }
+}
+
+priv fn dialect_always_quote(d: Dialect) -> bool {
+    d == .Snowflake
+}
+
+priv fn dialect_has_concat_fn(d: Dialect) -> bool {
+    !(d is .Sqlite | .Redshift)
+}
+
+priv fn dialect_set_ops_distinct(d: Dialect) -> bool {
+    !(d is .Sqlite | .MsSql | .Snowflake)
+}
+
+priv fn dialect_unbounded_limit(d: Dialect) -> Option<i64> {
+    match d {
+        .Sqlite | .MySql | .BigQuery | .Snowflake => .Some(9223372036854775807i64),
+        _ => .None,
+    }
+}
+
+priv fn dialect_supports_nulls_order(d: Dialect) -> bool {
+    !(d is .MySql | .MsSql)
+}
+
+priv fn dialect_requires_window_order(d: Dialect) -> bool {
+    d == .Snowflake
+}
+
+priv fn is_sql_reserved_keyword(ident: str, d: Dialect) -> bool {
+    let up: str = std.text.ascii_upper_str(ident)
+    // Core SQL / PostgreSQL / SQLite / DuckDB / BigQuery / MySQL reserved words
+    if up == "ALL" || up == "ALTER" || up == "ANALYZE" || up == "AND" || up == "ANY"
+        || up == "ARRAY" || up == "AS" || up == "ASC" || up == "BETWEEN" || up == "BY"
+        || up == "CASE" || up == "CAST" || up == "CHECK" || up == "COLLATE" || up == "COLUMN"
+        || up == "COMMIT" || up == "CONSTRAINT" || up == "CREATE" || up == "CROSS"
+        || up == "CURRENT" || up == "CURRENT_DATE" || up == "CURRENT_TIME"
+        || up == "CURRENT_TIMESTAMP" || up == "CURRENT_USER" || up == "DEFAULT"
+        || up == "DELETE" || up == "DESC" || up == "DISTINCT" || up == "DO" || up == "DROP"
+        || up == "ELSE" || up == "END" || up == "ESCAPE" || up == "EXCEPT" || up == "EXCLUDE"
+        || up == "EXISTS" || up == "EXTRACT" || up == "FALSE" || up == "FETCH" || up == "FILTER"
+        || up == "FIRST" || up == "FOLLOWING" || up == "FOR" || up == "FOREIGN" || up == "FROM"
+        || up == "FULL" || up == "GRANT" || up == "GROUP" || up == "GROUPS" || up == "HAVING"
+        || up == "IF" || up == "ILIKE" || up == "IN" || up == "INDEX" || up == "INNER"
+        || up == "INSERT" || up == "INTERSECT" || up == "INTERVAL" || up == "INTO" || up == "IS"
+        || up == "ISNULL" || up == "JOIN" || up == "KEY" || up == "LAST" || up == "LATERAL"
+        || up == "LEADING" || up == "LEFT" || up == "LIKE" || up == "LIMIT" || up == "MATCH"
+        || up == "NATURAL" || up == "NO" || up == "NOT" || up == "NOTNULL" || up == "NULL"
+        || up == "NULLS" || up == "OF" || up == "OFFSET" || up == "ON" || up == "ONLY"
+        || up == "OR" || up == "ORDER" || up == "OUTER" || up == "OVER" || up == "PARTITION"
+        || up == "PLACING" || up == "PRECEDING" || up == "PRIMARY" || up == "QUALIFY"
+        || up == "RANGE" || up == "RECURSIVE" || up == "REFERENCES" || up == "REGEXP"
+        || up == "REPLACE" || up == "RETURNING" || up == "RIGHT" || up == "ROLLUP"
+        || up == "ROW" || up == "ROWS" || up == "SELECT" || up == "SET" || up == "SIMILAR"
+        || up == "SOME" || up == "STRUCT" || up == "SYMMETRIC" || up == "TABLE" || up == "THEN"
+        || up == "TO" || up == "TRAILING" || up == "TRUE" || up == "UNBOUNDED" || up == "UNION"
+        || up == "UNIQUE" || up == "UNNEST" || up == "UPDATE" || up == "USER" || up == "USING"
+        || up == "VALUES" || up == "WHEN" || up == "WHERE" || up == "WINDOW" || up == "WITH"
+        || up == "WITHIN" || up == "WITHOUT"
+    {
+        return true
+    }
+    if d == .Redshift {
+        if up == "TIME" || up == "TIMESTAMP" || up == "TOP" || up == "MINUS" || up == "PERCENT"
+            || up == "SYSDATE" || up == "SYSTEM" || up == "TAG" || up == "RAW"
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_plain_sql_ident(ident: str) -> bool {
+    let bytes: [u8] = ident
+    if bytes.is_empty() {
+        return false
+    }
+    let b0: u8 = bytes[0u64]
+    if !(std.text.is_ascii_alpha(b0) || b0 == '_') {
+        return false
+    }
+    for i in 1u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if !(std.text.is_ascii_alnum(b) || b == '_') {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// SQL Writer Context
+// ---------------------------------------------------------------------------
+
+priv struct SqlGen {
+    priv out: std.text.Builder,
+    priv dialect: Dialect,
+    priv format: bool,
+    priv indent: u64,
+}
+
+priv fn SqlGen.new(dialect: Dialect, format: bool, cap: u64) -> SqlGen {
+    SqlGen {
+        out: std.text.Builder.with_capacity(cap),
+        dialect,
+        format,
+        indent: 0u64,
+    }
+}
+
+priv fn SqlGen.newline(mut g: SqlGen) {
+    if g.format {
+        g.out.push_byte('\n')
+        for _ in 0u64..g.indent {
+            g.out.push_str("  ")
+        }
+    } else {
+        g.out.push_byte(' ')
+    }
+}
+
+priv fn SqlGen.newline_plus(mut g: SqlGen, extra: u64) {
+    if g.format {
+        g.out.push_byte('\n')
+        for _ in 0u64..(g.indent + extra) {
+            g.out.push_str("  ")
+        }
+    } else {
+        g.out.push_byte(' ')
+    }
+}
+
+priv fn SqlGen.write_ident_part(mut g: SqlGen, part: str) {
+    if part == "*" {
+        g.out.push_byte('*')
+        return
+    }
+    let must_quote: bool = dialect_always_quote(g.dialect)
+        || !is_plain_sql_ident(part)
+        || is_sql_reserved_keyword(part, g.dialect)
+    if !must_quote {
+        g.out.push_str(part)
+        return
+    }
+    let open: u8 = dialect_quote_open(g.dialect)
+    let close: u8 = dialect_quote_close(g.dialect)
+    g.out.push_byte(open)
+    let bytes: [u8] = part
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b == close {
+            g.out.push_byte(close)
+            g.out.push_byte(close)
+            i += 1u64
+        } else if b < 128u8 {
+            g.out.push_byte(b)
+            i += 1u64
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(part, i)
+            let _ = g.out.push_scalar(d.c)
+            i += d.len
+        }
+    }
+    g.out.push_byte(close)
+}
+
+priv fn SqlGen.write_string_literal(mut g: SqlGen, s: str) {
+    g.out.push_byte('\'')
+    let bytes: [u8] = s
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b == '\'' {
+            g.out.push_str("''")
+            i += 1u64
+        } else if b < 128u8 {
+            g.out.push_byte(b)
+            i += 1u64
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(s, i)
+            let _ = g.out.push_scalar(d.c)
+            i += d.len
+        }
+    }
+    g.out.push_byte('\'')
+}
+
+// ---------------------------------------------------------------------------
+// Date / Time / Interval & strftime Translation
+// ---------------------------------------------------------------------------
+
+priv fn has_tz_offset(s: str) -> bool {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        return false
+    }
+    if bytes[n - 1u64] == 'Z' {
+        return true
+    }
+    if n >= 5u64 && (bytes[n - 5u64] == '+' || bytes[n - 5u64] == '-')
+        && std.text.is_ascii_digit(bytes[n - 4u64]) && std.text.is_ascii_digit(bytes[n - 3u64])
+        && std.text.is_ascii_digit(bytes[n - 2u64]) && std.text.is_ascii_digit(bytes[n - 1u64])
+    {
+        return true
+    }
+    if n >= 6u64 && (bytes[n - 6u64] == '+' || bytes[n - 6u64] == '-')
+        && bytes[n - 3u64] == ':'
+    {
+        return true
+    }
+    false
+}
+
+priv fn format_offset_with_colon(s: str) -> str {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    if n >= 5u64 && (bytes[n - 5u64] == '+' || bytes[n - 5u64] == '-')
+        && std.text.is_ascii_digit(bytes[n - 4u64]) && std.text.is_ascii_digit(bytes[n - 3u64])
+        && std.text.is_ascii_digit(bytes[n - 2u64]) && std.text.is_ascii_digit(bytes[n - 1u64])
+    {
+        let b: std.text.Builder = std.text.Builder.with_capacity(n + 1u64)
+        b.push_str(s[0u64..n - 2u64])
+        b.push_byte(':')
+        b.push_str(s[n - 2u64..n])
+        return b.finish()
+    }
+    s.clone()
+}
+
+priv fn interval_sql_unit(unit: str) -> Option<str> {
+    if unit == "years" {
+        .Some("YEAR")
+    } else if unit == "months" {
+        .Some("MONTH")
+    } else if unit == "weeks" {
+        .Some("WEEK")
+    } else if unit == "days" {
+        .Some("DAY")
+    } else if unit == "hours" {
+        .Some("HOUR")
+    } else if unit == "minutes" {
+        .Some("MINUTE")
+    } else if unit == "seconds" {
+        .Some("SECOND")
+    } else if unit == "milliseconds" {
+        .Some("MILLISECOND")
+    } else if unit == "microseconds" {
+        .Some("MICROSECOND")
+    } else {
+        .None
+    }
+}
+
+priv fn translate_date_format(fmt: str, d: Dialect) -> str fails { PrqlError } {
+    if d == .Generic || d == .Ansi || d == .Sqlite || d == .Snowflake {
+        fail PrqlError.simple(
+            .Codegen,
+            "E0311",
+            "`date.to_text` is not supported for dialect `${d.name()}`",
+            Span.empty(),
+        )
+    }
+    let out: std.text.Builder = std.text.Builder.with_capacity(fmt.len() * 2u64 + 8u64)
+    let bytes: [u8] = fmt
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        if bytes[i] == '%' && i + 1u64 < n {
+            let no_pad: bool = false
+            let k: u64 = i + 1u64
+            if bytes[k] == '-' && k + 1u64 < n {
+                no_pad = true
+                k += 1u64
+            }
+            let spec: u8 = bytes[k]
+            i = k + 1u64
+            if spec == '%' {
+                if d is .MySql | .DuckDb | .BigQuery {
+                    out.push_str("%%")
+                } else {
+                    out.push_byte('%')
+                }
+                continue
+            }
+            let mapped: Option<str> = match d {
+                .Postgres | .Redshift => {
+                    if spec == 'Y' { .Some("YYYY") }
+                    else if spec == 'y' { .Some("YY") }
+                    else if spec == 'm' { if no_pad { .Some("FMMM") } else { .Some("MM") } }
+                    else if spec == 'd' { if no_pad { .Some("FMDD") } else { .Some("DD") } }
+                    else if spec == 'H' { if no_pad { .Some("FMHH24") } else { .Some("HH24") } }
+                    else if spec == 'I' { .Some("HH12") }
+                    else if spec == 'M' { .Some("MI") }
+                    else if spec == 'S' { .Some("SS") }
+                    else if spec == 'f' { .Some("US") }
+                    else if spec == 'b' { .Some("Mon") }
+                    else if spec == 'B' { .Some("FMMonth") }
+                    else if spec == 'a' { .Some("Dy") }
+                    else if spec == 'A' { .Some("FMDay") }
+                    else if spec == 'p' { .Some("AM") }
+                    else if spec == 'F' { .Some("YYYY-MM-DD") }
+                    else if spec == 'D' { .Some("MM/DD/YY") }
+                    else { .None }
+                },
+                .MySql => {
+                    if spec == 'Y' { .Some("%Y") }
+                    else if spec == 'y' { .Some("%y") }
+                    else if spec == 'm' { if no_pad { .Some("%c") } else { .Some("%m") } }
+                    else if spec == 'd' { if no_pad { .Some("%e") } else { .Some("%d") } }
+                    else if spec == 'H' { if no_pad { .Some("%k") } else { .Some("%H") } }
+                    else if spec == 'I' { .Some("%I") }
+                    else if spec == 'M' { .Some("%i") }
+                    else if spec == 'S' { .Some("%S") }
+                    else if spec == 'f' { .Some("%f") }
+                    else if spec == 'b' { .Some("%b") }
+                    else if spec == 'B' { .Some("%M") }
+                    else if spec == 'a' { .Some("%a") }
+                    else if spec == 'A' { .Some("%W") }
+                    else if spec == 'p' { .Some("%p") }
+                    else if spec == 'F' { .Some("%Y-%m-%d") }
+                    else if spec == 'D' { .Some("%m/%d/%y") }
+                    else { .None }
+                },
+                .DuckDb => {
+                    if spec == 'Y' { .Some("%Y") }
+                    else if spec == 'y' { .Some("%y") }
+                    else if spec == 'm' { if no_pad { .Some("%-m") } else { .Some("%m") } }
+                    else if spec == 'd' { if no_pad { .Some("%-d") } else { .Some("%d") } }
+                    else if spec == 'H' { if no_pad { .Some("%-H") } else { .Some("%H") } }
+                    else if spec == 'I' { .Some("%I") }
+                    else if spec == 'M' { .Some("%M") }
+                    else if spec == 'S' { .Some("%S") }
+                    else if spec == 'f' { .Some("%f") }
+                    else if spec == 'b' { .Some("%b") }
+                    else if spec == 'B' { .Some("%B") }
+                    else if spec == 'a' { .Some("%a") }
+                    else if spec == 'A' { .Some("%A") }
+                    else if spec == 'p' { .Some("%p") }
+                    else if spec == 'F' { .Some("%Y-%m-%d") }
+                    else if spec == 'D' { .Some("%m/%d/%y") }
+                    else { .None }
+                },
+                .BigQuery => {
+                    if no_pad { .None }
+                    else if spec == 'Y' { .Some("%Y") }
+                    else if spec == 'y' { .Some("%y") }
+                    else if spec == 'm' { .Some("%m") }
+                    else if spec == 'd' { .Some("%d") }
+                    else if spec == 'H' { .Some("%H") }
+                    else if spec == 'I' { .Some("%I") }
+                    else if spec == 'M' { .Some("%M") }
+                    else if spec == 'S' { .Some("%S") }
+                    else if spec == 'b' { .Some("%b") }
+                    else if spec == 'B' { .Some("%B") }
+                    else if spec == 'a' { .Some("%a") }
+                    else if spec == 'A' { .Some("%A") }
+                    else if spec == 'p' { .Some("%p") }
+                    else if spec == 'F' { .Some("%Y-%m-%d") }
+                    else if spec == 'D' { .Some("%m/%d/%y") }
+                    else { .None }
+                },
+                .ClickHouse => {
+                    if spec == 'Y' { .Some("yyyy") }
+                    else if spec == 'y' { .Some("yy") }
+                    else if spec == 'm' { if no_pad { .Some("M") } else { .Some("MM") } }
+                    else if spec == 'd' { if no_pad { .Some("d") } else { .Some("dd") } }
+                    else if spec == 'H' { if no_pad { .Some("H") } else { .Some("HH") } }
+                    else if spec == 'I' { .Some("hh") }
+                    else if spec == 'M' { .Some("mm") }
+                    else if spec == 'S' { .Some("ss") }
+                    else if spec == 'f' { .Some("SSSSSS") }
+                    else if spec == 'b' { .Some("MMM") }
+                    else if spec == 'B' { .Some("MMMM") }
+                    else if spec == 'a' { .Some("EEE") }
+                    else if spec == 'A' { .Some("EEEE") }
+                    else if spec == 'p' { .Some("aa") }
+                    else if spec == 'F' { .Some("yyyy-MM-dd") }
+                    else if spec == 'D' { .Some("MM/dd/yy") }
+                    else { .None }
+                },
+                .MsSql => {
+                    if spec == 'Y' { .Some("yyyy") }
+                    else if spec == 'y' { .Some("yy") }
+                    else if spec == 'm' { if no_pad { .Some("M") } else { .Some("MM") } }
+                    else if spec == 'd' { if no_pad { .Some("d") } else { .Some("dd") } }
+                    else if spec == 'H' { if no_pad { .Some("H") } else { .Some("HH") } }
+                    else if spec == 'I' { .Some("hh") }
+                    else if spec == 'M' { .Some("mm") }
+                    else if spec == 'S' { .Some("ss") }
+                    else if spec == 'f' { .Some("ffffff") }
+                    else if spec == 'b' { .Some("MMM") }
+                    else if spec == 'B' { .Some("MMMM") }
+                    else if spec == 'a' { .Some("ddd") }
+                    else if spec == 'A' { .Some("dddd") }
+                    else if spec == 'p' { .Some("tt") }
+                    else if spec == 'F' { .Some("yyyy-MM-dd") }
+                    else if spec == 'D' { .Some("MM/dd/yy") }
+                    else { .None }
+                },
+                _ => .None,
+            }
+            match mapped {
+                .Some(s) => out.push_str(s),
+                .None => fail PrqlError.simple(
+                    .Codegen,
+                    "E0312",
+                    "unsupported date format specifier in `$fmt` for `${d.name()}`",
+                    Span.empty(),
+                ),
+            }
+        } else {
+            let b: u8 = bytes[i]
+            if b < 128u8 {
+                out.push_byte(b)
+                i += 1u64
+            } else {
+                let dc: std.text.Decoded = std.text.decode_char(fmt, i)
+                let _ = out.push_scalar(dc.c)
+                i += dc.len
+            }
+        }
+    }
+    out.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Expression Binding Precedence & SQL Emission
+// ---------------------------------------------------------------------------
+
+priv fn sql_binop_prec(op: BinOp) -> u8 {
+    match op {
+        .Or => 2u8,
+        .And => 3u8,
+        .Eq | .Ne | .Gt | .Lt | .Gte | .Lte | .RegexSearch => 6u8,
+        .Add | .Sub => 10u8,
+        .Mul | .DivFloat | .DivInt | .Mod => 11u8,
+        .Pow => 12u8,
+        .Coalesce => 100u8,
+    }
+}
+
+priv fn expr_prec(e: RqExpr, d: Dialect) -> u8 {
+    match e {
+        .Literal(_) | .Ident { .. } | .Param(_) | .Cast { .. }
+        | .Window { .. } | .Array(_) | .Case { .. } => 100u8,
+        .SString(_) => 100u8,
+        .IsNull { .. } => 7u8,
+        .Between { .. } | .InList { .. } => 7u8,
+        .Unary { op, .. } => match op {
+            .Not => 4u8,
+            _ => 13u8,
+        },
+        .Binary { op, .. } => sql_binop_prec(op),
+        .Call { name, .. } => {
+            if name == "std.concat" && !dialect_has_concat_fn(d) {
+                return 9u8
+            }
+            if name == "std.text.starts_with" || name == "std.text.contains" || name == "std.text.ends_with" {
+                return 7u8
+            }
+            if name == "std.math.log" {
+                return 11u8
+            }
+            if name == "std.regex_search" && (d == .Postgres || d == .Sqlite) {
+                return 7u8
+            }
+            if (name == "std.all" || name == "std.any") && d == .Sqlite {
+                return 6u8
+            }
+            100u8
+        },
+    }
+}
+
+priv fn SqlGen.write_expr_wrapped(mut g: SqlGen, e: RqExpr, min_prec: u8) fails { PrqlError } {
+    let ep: u8 = expr_prec(e, g.dialect)
+    if ep < min_prec {
+        g.out.push_byte('(')
+        g.write_expr(e)?
+        g.out.push_byte(')')
+    } else {
+        g.write_expr(e)?
+    }
+}
+
+priv fn SqlGen.write_literal(mut g: SqlGen, lit: Literal) fails { PrqlError } {
+    match lit {
+        .Null => g.out.push_str("NULL"),
+        .Integer(n) => g.out.push_i64(n),
+        .Float(raw) => g.out.push_str(raw),
+        .Boolean(b) => g.out.push_bool(b),
+        .String(s) | .RawString(s) => g.write_string_literal(s),
+        .Date(val) => {
+            if g.dialect == .Sqlite {
+                g.out.push_str("DATE(")
+                g.write_string_literal(val)
+                g.out.push_byte(')')
+            } else if g.dialect == .MsSql {
+                g.out.push_str("CAST(")
+                g.write_string_literal(val)
+                g.out.push_str(" AS DATE)")
+            } else {
+                g.out.push_str("DATE ")
+                g.write_string_literal(val)
+            }
+        },
+        .Time(val) => {
+            if g.dialect == .Sqlite {
+                g.out.push_str("TIME(")
+                g.write_string_literal(format_offset_with_colon(val))
+                g.out.push_byte(')')
+            } else if g.dialect == .MsSql {
+                g.out.push_str("CAST(")
+                g.write_string_literal(val)
+                g.out.push_str(" AS TIME)")
+            } else if g.dialect == .Postgres && has_tz_offset(val) {
+                g.out.push_str("TIMETZ ")
+                g.write_string_literal(val)
+            } else {
+                g.out.push_str("TIME ")
+                g.write_string_literal(val)
+            }
+        },
+        .Timestamp(val) => {
+            if g.dialect == .Sqlite {
+                g.out.push_str("DATETIME(")
+                g.write_string_literal(format_offset_with_colon(val))
+                g.out.push_byte(')')
+            } else if g.dialect == .MsSql {
+                let tz: bool = has_tz_offset(val)
+                g.out.push_str("CAST(")
+                g.write_string_literal(format_offset_with_colon(val))
+                g.out.push_str(if tz { " AS DATETIMEOFFSET)" } else { " AS DATETIME2)" })
+            } else if g.dialect == .Postgres && has_tz_offset(val) {
+                g.out.push_str("TIMESTAMPTZ ")
+                g.write_string_literal(val)
+            } else {
+                g.out.push_str("TIMESTAMP ")
+                g.write_string_literal(val)
+            }
+        },
+        .ValueAndUnit(vau) => {
+            if g.dialect == .MsSql || g.dialect == .Sqlite {
+                fail PrqlError.simple(
+                    .Codegen,
+                    "E0313",
+                    "standalone interval `${vau.n}${vau.unit}` is not supported on `${g.dialect.name()}` (add or subtract it from a date/timestamp)",
+                    Span.empty(),
+                )
+            }
+            let sql_unit: str = match interval_sql_unit(vau.unit) {
+                .Some(u) => u,
+                .None => fail PrqlError.simple(.Codegen, "E0313", "unsupported interval unit `${vau.unit}`", Span.empty()),
+            }
+            let n: i64 = vau.n
+            if g.dialect == .MySql && sql_unit == "MILLISECOND" {
+                n = n * 1000i64
+                sql_unit = "MICROSECOND"
+            }
+            g.out.push_str("INTERVAL ")
+            if g.dialect == .Postgres || g.dialect == .Snowflake || (g.dialect == .Redshift && sql_unit == "WEEK") {
+                g.out.push_byte('\'')
+                g.out.push_i64(n)
+                g.out.push_byte(' ')
+                g.out.push_str(sql_unit)
+                g.out.push_byte('\'')
+            } else if g.dialect == .Redshift {
+                g.out.push_byte('\'')
+                g.out.push_i64(n)
+                g.out.push_str("' ")
+                g.out.push_str(sql_unit)
+            } else {
+                g.out.push_i64(n)
+                g.out.push_byte(' ')
+                g.out.push_str(sql_unit)
+            }
+        },
+    }
+}
+
+priv fn SqlGen.try_write_date_interval_arith(
+    mut g: SqlGen,
+    left: RqExpr,
+    op: BinOp,
+    right: RqExpr,
+) -> bool fails { PrqlError } {
+    if !(g.dialect is .MsSql | .Sqlite) || !(op is .Add | .Sub) {
+        return false
+    }
+    let vau_opt: Option<ValueAndUnit> = match right {
+        .Literal(.ValueAndUnit(v)) => .Some(v.clone()),
+        _ => .None,
+    }
+    let vau: ValueAndUnit = match vau_opt {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let signed_n: i64 = if op == .Sub { 0i64 - vau.n } else { vau.n }
+    if g.dialect == .MsSql {
+        let dp: str = match interval_sql_unit(vau.unit) {
+            .Some(u) => std.text.ascii_lower_str(u),
+            .None => fail PrqlError.simple(.Codegen, "E0313", "unsupported interval unit `${vau.unit}`", Span.empty()),
+        }
+        g.out.push_str("DATEADD(")
+        g.out.push_str(dp)
+        g.out.push_str(", ")
+        g.out.push_i64(signed_n)
+        g.out.push_str(", ")
+        g.write_expr(left)?
+        g.out.push_byte(')')
+        return true
+    }
+    // SQLite: DATE/DATETIME(expr, '+N unit')
+    let (eff_n, eff_u): (i64, str) = if vau.unit == "weeks" {
+        (signed_n * 7i64, "days")
+    } else if vau.unit == "milliseconds" || vau.unit == "microseconds" {
+        fail PrqlError.simple(
+            .Codegen,
+            "E0313",
+            "`${vau.unit}` intervals are not supported on `sql.sqlite`",
+            Span.empty(),
+        )
+    } else {
+        (signed_n, vau.unit.clone())
+    }
+    let is_date_lit: bool = left is .Literal(.Date(_))
+    let keeps_date: bool = eff_u == "years" || eff_u == "months" || eff_u == "days"
+    g.out.push_str(if is_date_lit && keeps_date { "DATE(" } else { "DATETIME(" })
+    g.write_expr(left)?
+    g.out.push_str(", '")
+    if eff_n >= 0i64 {
+        g.out.push_byte('+')
+    }
+    g.out.push_i64(eff_n)
+    g.out.push_byte(' ')
+    g.out.push_str(eff_u)
+    g.out.push_str("')")
+    true
+}
+
+priv fn SqlGen.write_call(mut g: SqlGen, name: str, args: Vec<RqExpr>) fails { PrqlError } {
+    // Aggregates
+    if name == "std.count" {
+        g.out.push_str("COUNT(*)")
+        return
+    }
+    if name == "std.count_distinct" && args.len() == 1u64 {
+        g.out.push_str("COUNT(DISTINCT ")
+        g.write_expr(args[0u64])?
+        g.out.push_byte(')')
+        return
+    }
+    if name == "std.sum" && args.len() == 1u64 {
+        g.out.push_str("SUM(")
+        g.write_expr(args[0u64])?
+        g.out.push_byte(')')
+        return
+    }
+    if name == "std.average" && args.len() == 1u64 {
+        g.out.push_str("AVG(")
+        g.write_expr(args[0u64])?
+        g.out.push_byte(')')
+        return
+    }
+    if name == "std.min" && args.len() == 1u64 {
+        g.out.push_str("MIN(")
+        g.write_expr(args[0u64])?
+        g.out.push_byte(')')
+        return
+    }
+    if name == "std.max" && args.len() == 1u64 {
+        g.out.push_str("MAX(")
+        g.write_expr(args[0u64])?
+        g.out.push_byte(')')
+        return
+    }
+    if name == "std.stddev" && args.len() == 1u64 {
+        g.out.push_str("STDDEV(")
+        g.write_expr(args[0u64])?
+        g.out.push_byte(')')
+        return
+    }
+    if name == "std.all" && args.len() == 1u64 {
+        if g.dialect == .Sqlite {
+            g.out.push_str("MIN(")
+            g.write_expr(args[0u64])?
+            g.out.push_str(") > 0")
+        } else {
+            g.out.push_str("BOOL_AND(")
+            g.write_expr(args[0u64])?
+            g.out.push_byte(')')
+        }
+        return
+    }
+    if name == "std.any" && args.len() == 1u64 {
+        if g.dialect == .Sqlite {
+            g.out.push_str("MAX(")
+            g.write_expr(args[0u64])?
+            g.out.push_str(") > 0")
+        } else {
+            g.out.push_str("BOOL_OR(")
+            g.write_expr(args[0u64])?
+            g.out.push_byte(')')
+        }
+        return
+    }
+    if name == "std.concat_array" && args.len() == 1u64 {
+        if g.dialect == .Sqlite {
+            g.out.push_str("GROUP_CONCAT(")
+            g.write_expr(args[0u64])?
+            g.out.push_str(", '')")
+        } else {
+            g.out.push_str("STRING_AGG(")
+            g.write_expr(args[0u64])?
+            g.out.push_str(", '')")
+        }
+        return
+    }
+
+    // Window functions (inner call; `OVER (...)` emitted by `.Window`)
+    if name == "std.row_number" {
+        g.out.push_str("ROW_NUMBER()")
+        return
+    }
+    if name == "std.rank" {
+        g.out.push_str("RANK()")
+        return
+    }
+    if name == "std.rank_dense" {
+        g.out.push_str("DENSE_RANK()")
+        return
+    }
+    if name == "std.first" && args.len() == 1u64 {
+        g.out.push_str("FIRST_VALUE(")
+        g.write_expr(args[0u64])?
+        g.out.push_byte(')')
+        return
+    }
+    if name == "std.last" && args.len() == 1u64 {
+        g.out.push_str("LAST_VALUE(")
+        g.write_expr(args[0u64])?
+        g.out.push_byte(')')
+        return
+    }
+    if (name == "std.lag" || name == "std.lead") && args.len() == 2u64 {
+        g.out.push_str(if name == "std.lag" { "LAG(" } else { "LEAD(" })
+        // PRQL order is `lag offset column` -> SQL `LAG(column, offset)`
+        g.write_expr(args[1u64])?
+        g.out.push_str(", ")
+        g.write_expr(args[0u64])?
+        g.out.push_byte(')')
+        return
+    }
+
+    // Coalesce & Concat & Regex
+    if name == "std.coalesce" {
+        g.out.push_str("COALESCE(")
+        for i in 0u64..args.len() {
+            if i > 0u64 {
+                g.out.push_str(", ")
+            }
+            g.write_expr(args[i])?
+        }
+        g.out.push_byte(')')
+        return
+    }
+    if name == "std.concat" {
+        if dialect_has_concat_fn(g.dialect) {
+            g.out.push_str("CONCAT(")
+            for i in 0u64..args.len() {
+                if i > 0u64 {
+                    g.out.push_str(", ")
+                }
+                g.write_expr(args[i])?
+            }
+            g.out.push_byte(')')
+        } else {
+            for i in 0u64..args.len() {
+                if i > 0u64 {
+                    g.out.push_str(" || ")
+                }
+                g.write_expr_wrapped(args[i], 10u8)?
+            }
+        }
+        return
+    }
+    if name == "std.regex_search" && args.len() == 2u64 {
+        match g.dialect {
+            .Postgres => {
+                g.write_expr_wrapped(args[0u64], 8u8)?
+                g.out.push_str(" ~ ")
+                g.write_expr_wrapped(args[1u64], 8u8)?
+            },
+            .BigQuery => {
+                g.out.push_str("REGEXP_CONTAINS(")
+                g.write_expr(args[0u64])?
+                g.out.push_str(", ")
+                g.write_expr(args[1u64])?
+                g.out.push_byte(')')
+            },
+            .ClickHouse => {
+                g.out.push_str("match(")
+                g.write_expr(args[0u64])?
+                g.out.push_str(", ")
+                g.write_expr(args[1u64])?
+                g.out.push_byte(')')
+            },
+            .DuckDb => {
+                g.out.push_str("REGEXP_MATCHES(")
+                g.write_expr(args[0u64])?
+                g.out.push_str(", ")
+                g.write_expr(args[1u64])?
+                g.out.push_byte(')')
+            },
+            .MySql => {
+                g.out.push_str("REGEXP_LIKE(")
+                g.write_expr(args[0u64])?
+                g.out.push_str(", ")
+                g.write_expr(args[1u64])?
+                g.out.push_str(", 'c')")
+            },
+            .Sqlite => {
+                g.write_expr_wrapped(args[0u64], 8u8)?
+                g.out.push_str(" REGEXP ")
+                g.write_expr_wrapped(args[1u64], 8u8)?
+            },
+            .MsSql => {
+                fail PrqlError.simple(.Codegen, "E0310", "regex operator `~=` is not supported in `sql.mssql`", Span.empty())
+            },
+            _ => {
+                g.out.push_str("REGEXP(")
+                g.write_expr(args[0u64])?
+                g.out.push_str(", ")
+                g.write_expr(args[1u64])?
+                g.out.push_byte(')')
+            },
+        }
+        return
+    }
+
+    // `std.math.*`
+    if name == "std.math.pi" {
+        g.out.push_str("PI()")
+        return
+    }
+    if name == "std.math.abs" && args.len() == 1u64 {
+        g.out.push_str("ABS(")
+        g.write_expr(args[0u64])?
+        g.out.push_byte(')')
+        return
+    }
+    if name == "std.math.floor" && args.len() == 1u64 {
+        g.out.push_str("FLOOR(")
+        g.write_expr(args[0u64])?
+        g.out.push_byte(')')
+        return
+    }
+    if name == "std.math.ceil" && args.len() == 1u64 {
+        g.out.push_str(if g.dialect == .MsSql { "CEILING(" } else { "CEIL(" })
+        g.write_expr(args[0u64])?
+        g.out.push_byte(')')
+        return
+    }
+    if name == "std.math.exp" && args.len() == 1u64 {
+        g.out.push_str("EXP(")
+        g.write_expr(args[0u64])?
+        g.out.push_byte(')')
+        return
+    }
+    if name == "std.math.ln" && args.len() == 1u64 {
+        g.out.push_str(if g.dialect == .MsSql { "LOG(" } else { "LN(" })
+        g.write_expr(args[0u64])?
+        g.out.push_byte(')')
+        return
+    }
+    if name == "std.math.log10" && args.len() == 1u64 {
+        g.out.push_str("LOG10(")
+        g.write_expr(args[0u64])?
+        g.out.push_byte(')')
+        return
+    }
+    if name == "std.math.log" && args.len() == 2u64 {
+        // PRQL: `math.log base col` -> `LOG10(col) / LOG10(base)`
+        g.out.push_str("LOG10(")
+        g.write_expr(args[1u64])?
+        g.out.push_str(") / LOG10(")
+        g.write_expr(args[0u64])?
+        g.out.push_byte(')')
+        return
+    }
+    if name == "std.math.sqrt" && args.len() == 1u64 {
+        g.out.push_str("SQRT(")
+        g.write_expr(args[0u64])?
+        g.out.push_byte(')')
+        return
+    }
+    if name == "std.math.degrees" && args.len() == 1u64 {
+        if g.dialect == .BigQuery {
+            g.out.push_byte('(')
+            g.write_expr(args[0u64])?
+            g.out.push_str(" * 180 / PI())")
+        } else {
+            g.out.push_str("DEGREES(")
+            g.write_expr(args[0u64])?
+            g.out.push_byte(')')
+        }
+        return
+    }
+    if name == "std.math.radians" && args.len() == 1u64 {
+        if g.dialect == .BigQuery {
+            g.out.push_byte('(')
+            g.write_expr(args[0u64])?
+            g.out.push_str(" * PI() / 180)")
+        } else {
+            g.out.push_str("RADIANS(")
+            g.write_expr(args[0u64])?
+            g.out.push_byte(')')
+        }
+        return
+    }
+    if (name == "std.math.cos" || name == "std.math.acos" || name == "std.math.sin"
+        || name == "std.math.asin" || name == "std.math.tan" || name == "std.math.atan")
+        && args.len() == 1u64
+    {
+        let sub_nm: str = name[9u64..name.len()].clone()
+        let fn_up: str = std.text.ascii_upper_str(sub_nm)
+        g.out.push_str(fn_up)
+        g.out.push_byte('(')
+        g.write_expr(args[0u64])?
+        g.out.push_byte(')')
+        return
+    }
+    if name == "std.math.pow" && args.len() == 2u64 {
+        // PRQL: `math.pow exponent column` -> `POW(column, exponent)` (POWER in MsSql)
+        g.out.push_str(if g.dialect == .MsSql { "POWER(" } else { "POW(" })
+        g.write_expr(args[1u64])?
+        g.out.push_str(", ")
+        g.write_expr(args[0u64])?
+        g.out.push_byte(')')
+        return
+    }
+    if name == "std.math.round" && args.len() == 2u64 {
+        // PRQL: `math.round n_digits column` -> `ROUND(column, n_digits)`
+        g.out.push_str("ROUND(")
+        if g.dialect == .Postgres {
+            g.out.push_byte('(')
+            g.write_expr(args[1u64])?
+            g.out.push_str(")::numeric")
+        } else {
+            g.write_expr(args[1u64])?
+        }
+        g.out.push_str(", ")
+        g.write_expr(args[0u64])?
+        g.out.push_byte(')')
+        return
+    }
+
+    // `std.text.*`
+    if (name == "std.text.lower" || name == "std.text.upper" || name == "std.text.ltrim"
+        || name == "std.text.rtrim" || name == "std.text.trim")
+        && args.len() == 1u64
+    {
+        let sub_nm: str = name[9u64..name.len()].clone()
+        let fn_up: str = std.text.ascii_upper_str(sub_nm)
+        g.out.push_str(fn_up)
+        g.out.push_byte('(')
+        g.write_expr(args[0u64])?
+        g.out.push_byte(')')
+        return
+    }
+    if name == "std.text.length" && args.len() == 1u64 {
+        let fname: str = match g.dialect {
+            .MsSql => "LEN",
+            .Sqlite | .DuckDb | .Snowflake => "LENGTH",
+            _ => "CHAR_LENGTH",
+        }
+        g.out.push_str(fname)
+        g.out.push_byte('(')
+        g.write_expr(args[0u64])?
+        g.out.push_byte(')')
+        return
+    }
+    if name == "std.text.extract" && args.len() == 3u64 {
+        // PRQL: `text.extract offset length column` -> `SUBSTRING(column, offset, length)`
+        g.out.push_str(if g.dialect == .Postgres { "SUBSTR(" } else { "SUBSTRING(" })
+        g.write_expr(args[2u64])?
+        g.out.push_str(", ")
+        g.write_expr(args[0u64])?
+        g.out.push_str(", ")
+        g.write_expr(args[1u64])?
+        g.out.push_byte(')')
+        return
+    }
+    if name == "std.text.replace" && args.len() == 3u64 {
+        // PRQL: `text.replace pattern replacement column` -> `REPLACE(column, pattern, replacement)`
+        g.out.push_str("REPLACE(")
+        g.write_expr(args[2u64])?
+        g.out.push_str(", ")
+        g.write_expr(args[0u64])?
+        g.out.push_str(", ")
+        g.write_expr(args[1u64])?
+        g.out.push_byte(')')
+        return
+    }
+    if name == "std.text.starts_with" && args.len() == 2u64 {
+        g.write_expr_wrapped(args[1u64], 8u8)?
+        g.out.push_str(" LIKE ")
+        if dialect_has_concat_fn(g.dialect) {
+            g.out.push_str("CONCAT(")
+            g.write_expr(args[0u64])?
+            g.out.push_str(", '%')")
+        } else {
+            g.write_expr_wrapped(args[0u64], 12u8)?
+            g.out.push_str(" || '%'")
+        }
+        return
+    }
+    if name == "std.text.contains" && args.len() == 2u64 {
+        g.write_expr_wrapped(args[1u64], 8u8)?
+        g.out.push_str(" LIKE ")
+        if dialect_has_concat_fn(g.dialect) {
+            g.out.push_str("CONCAT('%', ")
+            g.write_expr(args[0u64])?
+            g.out.push_str(", '%')")
+        } else {
+            g.out.push_str("'%' || ")
+            g.write_expr_wrapped(args[0u64], 12u8)?
+            g.out.push_str(" || '%'")
+        }
+        return
+    }
+    if name == "std.text.ends_with" && args.len() == 2u64 {
+        g.write_expr_wrapped(args[1u64], 8u8)?
+        g.out.push_str(" LIKE ")
+        if dialect_has_concat_fn(g.dialect) {
+            g.out.push_str("CONCAT('%', ")
+            g.write_expr(args[0u64])?
+            g.out.push_byte(')')
+        } else {
+            g.out.push_str("'%' || ")
+            g.write_expr_wrapped(args[0u64], 12u8)?
+        }
+        return
+    }
+
+    // `std.date.*`
+    if name == "std.date.now" {
+        match g.dialect {
+            .BigQuery => g.out.push_str("CURRENT_TIMESTAMP()"),
+            .MySql => g.out.push_str("NOW()"),
+            .ClickHouse => g.out.push_str("now()"),
+            _ => g.out.push_str("CURRENT_TIMESTAMP"),
+        }
+        return
+    }
+    if name == "std.date.trunc" && args.len() == 2u64 {
+        let unit_s: str = match args[0u64] {
+            .Literal(.String(s)) => s.clone(),
+            _ => fail PrqlError.simple(.Codegen, "E0314", "`date.trunc` requires a string literal unit", Span.empty()),
+        }
+        if g.dialect == .MySql || g.dialect == .Sqlite {
+            fail PrqlError.simple(.Codegen, "E0314", "`date.trunc` is not supported in `${g.dialect.name()}`", Span.empty())
+        }
+        if g.dialect == .BigQuery {
+            g.out.push_str("DATE_TRUNC(")
+            g.write_expr(args[1u64])?
+            g.out.push_str(", ")
+            g.out.push_str(std.text.ascii_upper_str(unit_s))
+            g.out.push_byte(')')
+        } else if g.dialect == .MsSql {
+            g.out.push_str("DATETRUNC(")
+            g.out.push_str(std.text.ascii_lower_str(unit_s))
+            g.out.push_str(", ")
+            g.write_expr(args[1u64])?
+            g.out.push_byte(')')
+        } else {
+            g.out.push_str("DATE_TRUNC(")
+            g.write_string_literal(unit_s)
+            g.out.push_str(", ")
+            g.write_expr(args[1u64])?
+            g.out.push_byte(')')
+        }
+        return
+    }
+    if name == "std.date.diff" && args.len() == 3u64 {
+        let unit_s: str = match args[0u64] {
+            .Literal(.String(s)) => s.clone(),
+            _ => fail PrqlError.simple(.Codegen, "E0315", "`date.diff` requires a unit identifier", Span.empty()),
+        }
+        if g.dialect == .Postgres || g.dialect == .Sqlite {
+            fail PrqlError.simple(.Codegen, "E0315", "`date.diff` is not supported in `${g.dialect.name()}`", Span.empty())
+        }
+        if g.dialect == .BigQuery {
+            g.out.push_str("DATE_DIFF(")
+            g.write_expr(args[2u64])?
+            g.out.push_str(", ")
+            g.write_expr(args[1u64])?
+            g.out.push_str(", ")
+            g.out.push_str(unit_s)
+            g.out.push_byte(')')
+        } else if g.dialect == .MySql {
+            g.out.push_str("TIMESTAMPDIFF(")
+            g.out.push_str(unit_s)
+            g.out.push_str(", ")
+            g.write_expr(args[1u64])?
+            g.out.push_str(", ")
+            g.write_expr(args[2u64])?
+            g.out.push_byte(')')
+        } else if g.dialect == .DuckDb {
+            g.out.push_str("datediff(")
+            g.write_string_literal(unit_s)
+            g.out.push_str(", ")
+            g.write_expr(args[1u64])?
+            g.out.push_str(", ")
+            g.write_expr(args[2u64])?
+            g.out.push_byte(')')
+        } else if g.dialect == .ClickHouse {
+            g.out.push_str("dateDiff(")
+            g.write_string_literal(unit_s)
+            g.out.push_str(", ")
+            g.write_expr(args[1u64])?
+            g.out.push_str(", ")
+            g.write_expr(args[2u64])?
+            g.out.push_byte(')')
+        } else {
+            g.out.push_str("DATEDIFF(")
+            g.out.push_str(unit_s)
+            g.out.push_str(", ")
+            g.write_expr(args[1u64])?
+            g.out.push_str(", ")
+            g.write_expr(args[2u64])?
+            g.out.push_byte(')')
+        }
+        return
+    }
+    if name == "std.date.to_text" && args.len() == 2u64 {
+        let fmt_s: str = match args[0u64] {
+            .Literal(.String(s)) => s.clone(),
+            _ => fail PrqlError.simple(.Codegen, "E0311", "`date.to_text` requires a string literal format", Span.empty()),
+        }
+        let sql_fmt: str = translate_date_format(fmt_s, g.dialect)?
+        match g.dialect {
+            .Postgres | .Redshift => {
+                g.out.push_str("TO_CHAR(")
+                g.write_expr(args[1u64])?
+                g.out.push_str(", ")
+                g.write_string_literal(sql_fmt)
+                g.out.push_byte(')')
+            },
+            .MySql => {
+                g.out.push_str("DATE_FORMAT(")
+                g.write_expr(args[1u64])?
+                g.out.push_str(", ")
+                g.write_string_literal(sql_fmt)
+                g.out.push_byte(')')
+            },
+            .DuckDb => {
+                g.out.push_str("strftime(")
+                g.write_expr(args[1u64])?
+                g.out.push_str(", ")
+                g.write_string_literal(sql_fmt)
+                g.out.push_byte(')')
+            },
+            .BigQuery => {
+                g.out.push_str("FORMAT_TIMESTAMP(")
+                g.write_string_literal(sql_fmt)
+                g.out.push_str(", CAST(")
+                g.write_expr(args[1u64])?
+                g.out.push_str(" AS TIMESTAMP))")
+            },
+            .ClickHouse => {
+                g.out.push_str("formatDateTimeInJodaSyntax(")
+                g.write_expr(args[1u64])?
+                g.out.push_str(", ")
+                g.write_string_literal(sql_fmt)
+                g.out.push_byte(')')
+            },
+            .MsSql => {
+                g.out.push_str("FORMAT(")
+                g.write_expr(args[1u64])?
+                g.out.push_str(", ")
+                g.write_string_literal(sql_fmt)
+                g.out.push_byte(')')
+            },
+            _ => fail PrqlError.simple(.Codegen, "E0311", "`date.to_text` requires a concrete dialect", Span.empty()),
+        }
+        return
+    }
+
+    // Fallback: emit SQL function call verbatim
+    g.out.push_str(name)
+    g.out.push_byte('(')
+    for i in 0u64..args.len() {
+        if i > 0u64 {
+            g.out.push_str(", ")
+        }
+        g.write_expr(args[i])?
+    }
+    g.out.push_byte(')')
+}
+
+priv fn SqlGen.write_window_bound(mut g: SqlGen, b: RqWindowBound) {
+    match b {
+        .UnboundedPreceding => g.out.push_str("UNBOUNDED PRECEDING"),
+        .Preceding(n) => {
+            g.out.push_i64(n)
+            g.out.push_str(" PRECEDING")
+        },
+        .CurrentRow => g.out.push_str("CURRENT ROW"),
+        .Following(n) => {
+            g.out.push_i64(n)
+            g.out.push_str(" FOLLOWING")
+        },
+        .UnboundedFollowing => g.out.push_str("UNBOUNDED FOLLOWING"),
+    }
+}
+
+priv fn SqlGen.write_sort_item(mut g: SqlGen, s: RqSort) fails { PrqlError } {
+    if !dialect_supports_nulls_order(g.dialect) && s.nulls != .Default {
+        // Emulate NULLS FIRST / NULLS LAST for MySQL & MSSQL via CASE IS NULL
+        g.out.push_str("CASE WHEN ")
+        g.write_expr(s.expr)?
+        g.out.push_str(if s.nulls == .First { " IS NULL THEN 0 ELSE 1 END, " } else { " IS NULL THEN 1 ELSE 0 END, " })
+    }
+    g.write_expr(s.expr)?
+    if s.direction == .Desc {
+        g.out.push_str(" DESC")
+    }
+    if dialect_supports_nulls_order(g.dialect) {
+        if s.nulls == .First {
+            g.out.push_str(" NULLS FIRST")
+        } else if s.nulls == .Last {
+            g.out.push_str(" NULLS LAST")
+        }
+    }
+}
+
+priv fn SqlGen.write_sstring_items(mut g: SqlGen, items: Vec<RqInterpItem>) fails { PrqlError } {
+    for it in items {
+        match it {
+            .Text(s) => g.out.push_str(s),
+            .Expr { expr, min_prec } => {
+                let prev_dash: bool = !g.out.is_empty() && g.out.byte(g.out.len() - 1u64) == '-'
+                let sub: SqlGen = SqlGen.new(g.dialect, false, 32u64)
+                if min_prec > 0u8 {
+                    sub.write_expr_wrapped(expr.view(), min_prec)?
+                } else {
+                    sub.write_expr(expr.view())?
+                }
+                let rendered: str = sub.out.finish()
+                if prev_dash && rendered.starts_with("-") {
+                    g.out.push_byte('(')
+                    g.out.push_str(rendered)
+                    g.out.push_byte(')')
+                } else {
+                    g.out.push_str(rendered)
+                }
+            },
+        }
+    }
+}
+
+priv fn SqlGen.write_expr(mut g: SqlGen, e: RqExpr) fails { PrqlError } {
+    match e {
+        .Literal(lit) => g.write_literal(lit)?,
+        .Ident { table, column } => {
+            if table is .Some(t) {
+                g.write_ident_part(t)
+                g.out.push_byte('.')
+            }
+            g.write_ident_part(column)
+        },
+        .Param(p) => {
+            g.out.push_byte('$')
+            g.out.push_str(p)
+        },
+        .Unary { op, expr } => {
+            match op {
+                .Neg => {
+                    g.out.push_byte('-')
+                    let inner: view RqExpr = expr.view()
+                    let sub: SqlGen = SqlGen.new(g.dialect, false, 24u64)
+                    sub.write_expr_wrapped(inner, 13u8)?
+                    let s: str = sub.out.finish()
+                    if s.starts_with("-") {
+                        g.out.push_byte('(')
+                        g.out.push_str(s)
+                        g.out.push_byte(')')
+                    } else {
+                        g.out.push_str(s)
+                    }
+                },
+                .Add => g.write_expr(expr.view())?,
+                .Not => {
+                    g.out.push_str("NOT ")
+                    g.write_expr_wrapped(expr.view(), 5u8)?
+                },
+                .EqSelf => g.write_expr(expr.view())?,
+            }
+        },
+        .Binary { left, op, right } => {
+            // Dialect date +/- interval rewrites for MSSQL and SQLite
+            if g.try_write_date_interval_arith(left.view(), op, right.view())? {
+                return
+            }
+            // Special dialect-specific division & modulo operators
+            if op == .DivFloat {
+                let needs_float_mul: bool = g.dialect is .Ansi | .Postgres | .Sqlite | .BigQuery | .MsSql | .Redshift
+                if needs_float_mul {
+                    g.write_expr_wrapped(left.view(), 11u8)?
+                    g.out.push_str(" * 1.0 / ")
+                    g.write_expr_wrapped(right.view(), 12u8)?
+                } else {
+                    g.write_expr_wrapped(left.view(), 11u8)?
+                    g.out.push_str(" / ")
+                    g.write_expr_wrapped(right.view(), 12u8)?
+                }
+                return
+            }
+            if op == .DivInt {
+                if g.dialect == .Postgres || g.dialect == .DuckDb {
+                    g.out.push_str("TRUNC(")
+                    g.write_expr_wrapped(left.view(), 11u8)?
+                    g.out.push_str(" / ")
+                    g.write_expr_wrapped(right.view(), 12u8)?
+                    g.out.push_byte(')')
+                } else if g.dialect == .MySql || g.dialect == .ClickHouse {
+                    g.write_expr_wrapped(left.view(), 11u8)?
+                    g.out.push_str(" DIV ")
+                    g.write_expr_wrapped(right.view(), 12u8)?
+                } else if g.dialect == .Sqlite {
+                    g.out.push_str("CAST(ABS(")
+                    g.write_expr_wrapped(left.view(), 11u8)?
+                    g.out.push_str(" * 1.0 / ")
+                    g.write_expr_wrapped(right.view(), 12u8)?
+                    g.out.push_str(") AS INTEGER) * SIGN(")
+                    g.write_expr(left.view())?
+                    g.out.push_str(") * SIGN(")
+                    g.write_expr(right.view())?
+                    g.out.push_byte(')')
+                } else {
+                    g.out.push_str("FLOOR(ABS(")
+                    g.write_expr_wrapped(left.view(), 11u8)?
+                    g.out.push_str(" / ")
+                    g.write_expr_wrapped(right.view(), 12u8)?
+                    g.out.push_str(")) * SIGN(")
+                    g.write_expr(left.view())?
+                    g.out.push_str(") * SIGN(")
+                    g.write_expr(right.view())?
+                    g.out.push_byte(')')
+                }
+                return
+            }
+            if op == .Mod && g.dialect == .MySql {
+                g.out.push_str("MOD(")
+                g.write_expr(left.view())?
+                g.out.push_str(", ")
+                g.write_expr(right.view())?
+                g.out.push_byte(')')
+                return
+            }
+
+            let prec: u8 = sql_binop_prec(op)
+            let rhs_prec: u8 = if op == .Sub || op == .Mod { prec + 1u8 } else { prec }
+            g.write_expr_wrapped(left.view(), prec)?
+            let sym: str = match op {
+                .Mul => " * ",
+                .Mod => " % ",
+                .Add => " + ",
+                .Sub => " - ",
+                .Eq => " = ",
+                .Ne => " <> ",
+                .Gt => " > ",
+                .Lt => " < ",
+                .Gte => " >= ",
+                .Lte => " <= ",
+                .And => " AND ",
+                .Or => " OR ",
+                _ => " = ",
+            }
+            g.out.push_str(sym)
+            g.write_expr_wrapped(right.view(), rhs_prec)?
+        },
+        .IsNull { expr, negated } => {
+            g.write_expr_wrapped(expr.view(), 8u8)?
+            g.out.push_str(if negated { " IS NOT NULL" } else { " IS NULL" })
+        },
+        .Between { expr, low, high } => {
+            g.write_expr_wrapped(expr.view(), 8u8)?
+            g.out.push_str(" BETWEEN ")
+            g.write_expr_wrapped(low.view(), 8u8)?
+            g.out.push_str(" AND ")
+            g.write_expr_wrapped(high.view(), 8u8)?
+        },
+        .InList { expr, items, negated } => {
+            g.write_expr_wrapped(expr.view(), 8u8)?
+            g.out.push_str(if negated { " NOT IN (" } else { " IN (" })
+            for i in 0u64..items.len() {
+                if i > 0u64 {
+                    g.out.push_str(", ")
+                }
+                g.write_expr(items[i])?
+            }
+            g.out.push_byte(')')
+        },
+        .Case { branches, else_expr } => {
+            g.out.push_str("CASE")
+            for br in branches {
+                g.newline_plus(2u64)
+                g.out.push_str("WHEN ")
+                g.write_expr(br.condition.view())?
+                g.out.push_str(" THEN ")
+                g.write_expr(br.value.view())?
+            }
+            if else_expr is .Some(el) {
+                g.newline_plus(2u64)
+                g.out.push_str("ELSE ")
+                g.write_expr(el.view())?
+            }
+            g.newline_plus(1u64)
+            g.out.push_str("END")
+        },
+        .Cast { expr, type_name } => {
+            g.out.push_str("CAST(")
+            g.write_expr(expr.view())?
+            g.out.push_str(" AS ")
+            g.out.push_str(type_name)
+            g.out.push_byte(')')
+        },
+        .Call { name, args } => g.write_call(name, args)?,
+        .Window { expr, partition_by, order_by, frame } => {
+            g.write_expr(expr.view())?
+            g.out.push_str(" OVER (")
+            let wrote: bool = false
+            if !partition_by.is_empty() {
+                g.out.push_str("PARTITION BY ")
+                for i in 0u64..partition_by.len() {
+                    if i > 0u64 {
+                        g.out.push_str(", ")
+                    }
+                    g.write_expr(partition_by[i])?
+                }
+                wrote = true
+            }
+            if !order_by.is_empty() {
+                if wrote {
+                    g.out.push_byte(' ')
+                }
+                g.out.push_str("ORDER BY ")
+                for i in 0u64..order_by.len() {
+                    if i > 0u64 {
+                        g.out.push_str(", ")
+                    }
+                    g.write_sort_item(order_by[i])?
+                }
+                wrote = true
+            } else if dialect_requires_window_order(g.dialect) {
+                if wrote {
+                    g.out.push_byte(' ')
+                }
+                g.out.push_str("ORDER BY 1")
+                wrote = true
+            }
+            if frame is .Some(fr) {
+                if wrote {
+                    g.out.push_byte(' ')
+                }
+                g.out.push_str(if fr.kind == .Rows { "ROWS BETWEEN " } else { "RANGE BETWEEN " })
+                g.write_window_bound(fr.start)
+                g.out.push_str(" AND ")
+                g.write_window_bound(fr.end)
+            }
+            g.out.push_byte(')')
+        },
+        .SString(items) => g.write_sstring_items(items)?,
+        .Array(items) => {
+            g.out.push_byte('[')
+            for i in 0u64..items.len() {
+                if i > 0u64 {
+                    g.out.push_str(", ")
+                }
+                g.write_expr(items[i])?
+            }
+            g.out.push_byte(']')
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Table / Join / Select / SetOp / CTE SQL Emission
+// ---------------------------------------------------------------------------
+
+priv fn SqlGen.write_table_ref(mut g: SqlGen, tref: RqTableRef) fails { PrqlError } {
+    match tref {
+        .Table { parts, alias } => {
+            for i in 0u64..parts.len() {
+                if i > 0u64 {
+                    g.out.push_byte('.')
+                }
+                g.write_ident_part(parts[i])
+            }
+            if alias is .Some(al) {
+                g.out.push_str(" AS ")
+                g.write_ident_part(al)
+            }
+        },
+        .Subquery { relation, alias } => {
+            g.out.push_byte('(')
+            g.indent += 1u64
+            if g.format {
+                g.newline()
+            }
+            g.write_relation(relation.view())?
+            g.indent -= 1u64
+            if g.format {
+                g.newline()
+            }
+            g.out.push_byte(')')
+            if alias is .Some(al) {
+                g.out.push_str(" AS ")
+                g.write_ident_part(al)
+            }
+        },
+        .TableFunc { name, args, alias } => {
+            if name == "std.read_csv" && args.len() == 1u64 {
+                if g.dialect == .DuckDb {
+                    g.out.push_str("read_csv_auto(")
+                    g.write_expr(args[0u64])?
+                    g.out.push_byte(')')
+                } else if g.dialect == .ClickHouse {
+                    g.out.push_str("file(")
+                    g.write_expr(args[0u64])?
+                    g.out.push_str(", 'CSV')")
+                } else {
+                    g.out.push_str("read_csv(")
+                    g.write_expr(args[0u64])?
+                    g.out.push_byte(')')
+                }
+            } else if name == "std.read_json" && args.len() == 1u64 {
+                if g.dialect == .DuckDb {
+                    g.out.push_str("read_json_auto(")
+                    g.write_expr(args[0u64])?
+                    g.out.push_byte(')')
+                } else if g.dialect == .ClickHouse {
+                    g.out.push_str("file(")
+                    g.write_expr(args[0u64])?
+                    g.out.push_str(", 'Json')")
+                } else {
+                    g.out.push_str("read_json(")
+                    g.write_expr(args[0u64])?
+                    g.out.push_byte(')')
+                }
+            } else if name == "std.read_parquet" && args.len() == 1u64 {
+                if g.dialect == .ClickHouse {
+                    g.out.push_str("file(")
+                    g.write_expr(args[0u64])?
+                    g.out.push_str(", 'Parquet')")
+                } else {
+                    g.out.push_str("read_parquet(")
+                    g.write_expr(args[0u64])?
+                    g.out.push_byte(')')
+                }
+            } else {
+                g.write_call(name, args)?
+            }
+            if alias is .Some(al) {
+                g.out.push_str(" AS ")
+                g.write_ident_part(al)
+            }
+        },
+        .RawSql { items, alias } => {
+            g.out.push_byte('(')
+            g.write_sstring_items(items)?
+            g.out.push_byte(')')
+            if alias is .Some(al) {
+                g.out.push_str(" AS ")
+                g.write_ident_part(al)
+            }
+        },
+    }
+}
+
+priv fn SqlGen.write_select_item(mut g: SqlGen, item: RqSelectItem) fails { PrqlError } {
+    match item {
+        .Wildcard => g.out.push_byte('*'),
+        .QualifiedWildcard(tbl) => {
+            g.write_ident_part(tbl)
+            g.out.push_str(".*")
+        },
+        .ExcludeWildcard { table, excluded } => {
+            if table is .Some(t) {
+                g.write_ident_part(t)
+                g.out.push_byte('.')
+            }
+            g.out.push_str(if g.dialect == .BigQuery { "* EXCEPT (" } else { "* EXCLUDE (" })
+            for i in 0u64..excluded.len() {
+                if i > 0u64 {
+                    g.out.push_str(", ")
+                }
+                g.write_ident_part(excluded[i])
+            }
+            g.out.push_byte(')')
+        },
+        .Expr { expr, alias } => {
+            g.write_expr(expr)?
+            if alias is .Some(al) {
+                g.out.push_str(" AS ")
+                g.write_ident_part(al)
+            }
+        },
+    }
+}
+
+priv fn SqlGen.write_select(mut g: SqlGen, sel: RqSelect) fails { PrqlError } {
+    g.out.push_str("SELECT")
+    if sel.distinct {
+        g.out.push_str(" DISTINCT")
+    } else if !sel.distinct_on.is_empty() {
+        g.out.push_str(" DISTINCT ON (")
+        for i in 0u64..sel.distinct_on.len() {
+            if i > 0u64 {
+                g.out.push_str(", ")
+            }
+            g.write_expr(sel.distinct_on[i])?
+        }
+        g.out.push_byte(')')
+    }
+
+    // MsSql uses `SELECT TOP N` when limit has no offset
+    let mssql_used_top: bool = false
+    if g.dialect == .MsSql && sel.offset.is_none() {
+        if sel.limit is .Some(lim) {
+            g.out.push_str(" TOP ")
+            g.out.push_i64(lim)
+            mssql_used_top = true
+        }
+    }
+
+    // Projection items
+    if sel.projection.is_empty() {
+        g.newline_plus(1u64)
+        g.out.push_byte('*')
+    } else {
+        for i in 0u64..sel.projection.len() {
+            if i > 0u64 {
+                g.out.push_byte(',')
+            }
+            g.newline_plus(1u64)
+            g.write_select_item(sel.projection[i])?
+        }
+    }
+
+    // FROM + JOINs
+    if sel.from is .Some(from_ref) {
+        g.newline()
+        g.out.push_str("FROM")
+        g.newline_plus(1u64)
+        g.write_table_ref(from_ref)?
+        for j in sel.joins {
+            g.newline_plus(1u64)
+            let kw: str = match j.side {
+                .Inner => "INNER JOIN ",
+                .Left => "LEFT OUTER JOIN ",
+                .Right => "RIGHT OUTER JOIN ",
+                .Full => "FULL OUTER JOIN ",
+            }
+            g.out.push_str(kw)
+            g.write_table_ref(j.table)?
+            g.out.push_str(" ON ")
+            g.write_expr(j.condition)?
+        }
+    }
+
+    // WHERE
+    if sel.where_clause is .Some(w) {
+        g.newline()
+        g.out.push_str("WHERE")
+        g.newline_plus(1u64)
+        g.write_expr(w)?
+    }
+
+    // GROUP BY
+    if !sel.group_by.is_empty() {
+        g.newline()
+        g.out.push_str("GROUP BY")
+        for i in 0u64..sel.group_by.len() {
+            if i > 0u64 {
+                g.out.push_byte(',')
+            }
+            g.newline_plus(1u64)
+            g.write_expr(sel.group_by[i])?
+        }
+    }
+
+    // HAVING
+    if sel.having is .Some(h) {
+        g.newline()
+        g.out.push_str("HAVING")
+        g.newline_plus(1u64)
+        g.write_expr(h)?
+    }
+
+    // ORDER BY (MsSql requires ORDER BY when OFFSET is emitted)
+    let needs_mssql_order: bool = g.dialect == .MsSql && sel.offset.is_some() && sel.order_by.is_empty()
+    if !sel.order_by.is_empty() {
+        g.newline()
+        g.out.push_str("ORDER BY")
+        for i in 0u64..sel.order_by.len() {
+            if i > 0u64 {
+                g.out.push_byte(',')
+            }
+            g.newline_plus(1u64)
+            g.write_sort_item(sel.order_by[i])?
+        }
+    } else if needs_mssql_order {
+        g.newline()
+        g.out.push_str("ORDER BY")
+        g.newline_plus(1u64)
+        g.out.push_str("(SELECT NULL)")
+    }
+
+    // LIMIT / OFFSET vs MsSql OFFSET ... ROWS FETCH NEXT ... ROWS ONLY
+    if g.dialect == .MsSql {
+        if !mssql_used_top && sel.offset is .Some(off) {
+            g.newline()
+            g.out.push_str("OFFSET ")
+            g.out.push_i64(off)
+            g.out.push_str(" ROWS")
+            if sel.limit is .Some(lim) {
+                g.newline()
+                g.out.push_str("FETCH NEXT ")
+                g.out.push_i64(lim)
+                g.out.push_str(" ROWS ONLY")
+            }
+        }
+    } else {
+        let eff_limit: Option<i64> = match sel.limit {
+            .Some(l) => .Some(l),
+            .None => if sel.offset.is_some() { dialect_unbounded_limit(g.dialect) } else { .None },
+        }
+        if eff_limit is .Some(lim) {
+            g.newline()
+            g.out.push_str("LIMIT")
+            g.newline_plus(1u64)
+            g.out.push_i64(lim)
+            if sel.offset is .Some(off) {
+                g.out.push_str(" OFFSET ")
+                g.out.push_i64(off)
+            }
+        } else if sel.offset is .Some(off) {
+            g.newline()
+            g.out.push_str("OFFSET ")
+            g.out.push_i64(off)
+        }
+    }
+}
+
+priv fn SqlGen.write_relation(mut g: SqlGen, rel: RqRelation) fails { PrqlError } {
+    match rel {
+        .Select(sel) => g.write_select(sel)?,
+        .Values { rows } => {
+            for ridx in 0u64..rows.len() {
+                if ridx > 0u64 {
+                    g.newline()
+                    g.out.push_str("UNION ALL")
+                    g.newline()
+                }
+                g.out.push_str("SELECT")
+                let row: Vec<RqSelectItem> = rows[ridx].clone()
+                for cidx in 0u64..row.len() {
+                    if cidx > 0u64 {
+                        g.out.push_byte(',')
+                    }
+                    g.newline_plus(1u64)
+                    g.write_select_item(row[cidx])?
+                }
+            }
+        },
+        .RawSql(items) => g.write_sstring_items(items)?,
+        .SetOp { op, distinct, left, right, order_by, limit, offset } => {
+            g.write_relation(left.view())?
+            g.newline()
+            let kw: str = match op {
+                .Union => "UNION",
+                .Except => "EXCEPT",
+                .Intersect => "INTERSECT",
+            }
+            g.out.push_str(kw)
+            if !distinct {
+                g.out.push_str(" ALL")
+            } else if dialect_set_ops_distinct(g.dialect) {
+                g.out.push_str(" DISTINCT")
+            }
+            g.newline()
+            g.write_relation(right.view())?
+            if !order_by.is_empty() {
+                g.newline()
+                g.out.push_str("ORDER BY")
+                for i in 0u64..order_by.len() {
+                    if i > 0u64 {
+                        g.out.push_byte(',')
+                    }
+                    g.newline_plus(1u64)
+                    g.write_sort_item(order_by[i])?
+                }
+            }
+            if limit is .Some(lim) {
+                g.newline()
+                g.out.push_str("LIMIT")
+                g.newline_plus(1u64)
+                g.out.push_i64(lim)
+            }
+            if offset is .Some(off) {
+                g.out.push_str(" OFFSET ")
+                g.out.push_i64(off)
+            }
+        },
+    }
+}
+
+/// Generate SQL text from a resolved `RqQuery` using `opts`.
+pub fn generate_sql(query: RqQuery, opts: Options) -> str fails { PrqlError } {
+    let Target.Sql(opt_d) = opts.target
+    let dialect: Dialect = match opt_d {
+        .Some(d) => d,
+        .None => query.target_dialect ?? .Generic,
+    }
+
+    let g: SqlGen = SqlGen.new(dialect, opts.format, 256u64)
+
+    // Emit WITH [RECURSIVE] CTEs if present
+    if !query.ctes.is_empty() {
+        let any_rec: bool = for c in query.ctes {
+            if c.recursive {
+                break true
+            }
+        } else {
+            false
+        }
+        g.out.push_str(if any_rec { "WITH RECURSIVE " } else { "WITH " })
+        for i in 0u64..query.ctes.len() {
+            if i > 0u64 {
+                g.out.push_byte(',')
+                g.newline()
+            }
+            let cte: view RqCte = query.ctes[i]
+            g.write_ident_part(cte.name)
+            g.out.push_str(" AS (")
+            g.indent += 1u64
+            if g.format {
+                g.newline()
+            }
+            g.write_relation(cte.relation)?
+            g.indent -= 1u64
+            if g.format {
+                g.newline()
+            }
+            g.out.push_byte(')')
+        }
+        g.newline()
+    }
+
+    g.write_relation(query.main)?
+
+    if opts.format {
+        g.out.push_byte('\n')
+    }
+
+    if opts.signature_comment {
+        if opts.format {
+            g.out.push_byte('\n')
+        } else {
+            g.out.push_byte(' ')
+        }
+        g.out.push_str("-- Generated by PRQL compiler version:")
+        g.out.push_str(PRQL_VERSION)
+        g.out.push_str(" target:sql.")
+        g.out.push_str(dialect.name())
+        g.out.push_str(" (https://prql-lang.org)")
+        if opts.format {
+            g.out.push_byte('\n')
+        }
+    }
+
+    g.out.finish()
+}

@@ -1,0 +1,3132 @@
+/// Semantic resolver and PRQL PL-to-RQ IR lowerer.
+/// Resolves `let` CTEs and scalar constants, expands user-defined functions with defaults,
+/// tracks column/table lineage, infers CTE boundaries (HAVING vs CTE, post-window/post-take splits),
+/// and lowers all standard PRQL 0.13+ relational transforms into `RqQuery`.
+namespace prql
+
+/// Maximum depth for expanding user-defined functions and recursive relations.
+pub const MAX_RESOLVE_DEPTH: u64 = 64u64
+
+/// Construct a deterministic, input-salted `SipKey` (pure, zero capabilities, HashDoS-resistant).
+@overflow(wrap)
+priv fn derive_sip_key(salt: str) -> std.crypto.SipKey {
+    let bytes: [u8] = salt
+    let n: u64 = bytes.len()
+    let s0: u64 = 0x7072716C_30313330u64 ^ (n * 0x9E3779B97F4A7C15u64)
+    let s1: u64 = 0x426C6F6F_6453514Cu64 ^ (n * 0xBF58476D1CE4E5B9u64)
+    let step: u64 = if n > 64u64 { n / 64u64 } else { 1u64 }
+    let i: u64 = 0u64
+    while i < n {
+        let v: u64 = bytes[i].to_u64()
+        s0 = (s0 ^ v) * 0x9E3779B97F4A7C15u64
+        s1 = (s1 + (v << 7u64)) ^ (s0 >> 17u64)
+        i += step
+    }
+    let key_bytes: [u8; 16] = [0u8; 16]
+    for k in 0u64..8u64 {
+        key_bytes[k] = ((s0 >> (k * 8u64)) & 0xFFu64).to_u8()
+        key_bytes[k + 8u64] = ((s1 >> (k * 8u64)) & 0xFFu64).to_u8()
+    }
+    std.crypto.SipKey.from_bytes(key_bytes)
+}
+
+priv struct UserFunc {
+    priv params: Vec<FuncParam>,
+    priv named_params: Vec<FuncParam>,
+    priv body: Expr,
+}
+
+priv struct ColInfo {
+    priv name: str,
+    priv table: Option<str>,
+    priv expr: Option<RqExpr>,
+    priv is_agg: bool,
+    priv is_win: bool,
+}
+
+priv struct TableInfo {
+    priv name: str,
+    priv alias: Option<str>,
+}
+
+priv fn TableInfo.effective_name(t: TableInfo) -> str {
+    match t.alias {
+        .Some(a) => a.clone(),
+        .None => t.name.clone(),
+    }
+}
+
+priv struct PipelineState {
+    priv select: RqSelect,
+    priv tables: Vec<TableInfo>,
+    priv cols: Vec<ColInfo>,
+    priv has_wildcard: bool,
+    priv has_select: bool,
+    priv has_aggregate: bool,
+    priv has_window: bool,
+    priv has_take: bool,
+    priv has_distinct: bool,
+    priv has_sort: bool,
+    priv active_sort: Vec<RqSort>,
+    priv take_start: Option<i64>,
+    priv take_end: Option<i64>,
+    priv non_select: Option<RqRelation>,
+}
+
+priv fn PipelineState.empty() -> PipelineState {
+    PipelineState {
+        select: RqSelect.empty(),
+        tables: [],
+        cols: [],
+        has_wildcard: false,
+        has_select: false,
+        has_aggregate: false,
+        has_window: false,
+        has_take: false,
+        has_distinct: false,
+        has_sort: false,
+        active_sort: [],
+        take_start: .None,
+        take_end: .None,
+        non_select: .None,
+    }
+}
+
+priv struct WindowCtx {
+    priv active: bool,
+    priv partition_by: Vec<RqExpr>,
+    priv order_by: Vec<RqSort>,
+    priv frame: Option<RqWindowFrame>,
+}
+
+priv fn WindowCtx.none() -> WindowCtx {
+    WindowCtx {
+        active: false,
+        partition_by: [],
+        order_by: [],
+        frame: .None,
+    }
+}
+
+priv struct ExprCtx {
+    priv in_aggregate: bool,
+    priv window: WindowCtx,
+    priv this_table: Option<str>,
+    priv that_table: Option<str>,
+    priv in_having: bool,
+}
+
+priv fn ExprCtx.plain() -> ExprCtx {
+    ExprCtx {
+        in_aggregate: false,
+        window: WindowCtx.none(),
+        this_table: .None,
+        that_table: .None,
+        in_having: false,
+    }
+}
+
+priv struct Resolver {
+    priv src: str,
+    priv key: std.crypto.SipKey,
+    priv dialect: Dialect,
+    priv target_dialect: Option<Dialect>,
+    priv funcs: std.SecureMap<str, UserFunc>,
+    priv scalars: std.SecureMap<str, Expr>,
+    priv relations: std.SecureMap<str, Expr>,
+    priv emitted_ctes: std.SecureMap<str, Vec<str>>,
+    priv resolving_ctes: std.SecureMap<str, bool>,
+    priv imports: std.SecureMap<str, str>,
+    priv ctes: Vec<RqCte>,
+    priv next_table_id: u64,
+    priv next_expr_id: u64,
+    priv call_depth: u64,
+}
+
+priv fn Resolver.new(src: str, dialect_override: Option<Dialect>) -> Resolver {
+    let key: std.crypto.SipKey = derive_sip_key(src)
+    let d: Dialect = dialect_override ?? .Generic
+    Resolver {
+        src: src.clone(),
+        key,
+        dialect: d,
+        target_dialect: .None,
+        funcs: std.SecureMap.with_key<str, UserFunc>(key),
+        scalars: std.SecureMap.with_key<str, Expr>(key),
+        relations: std.SecureMap.with_key<str, Expr>(key),
+        emitted_ctes: std.SecureMap.with_key<str, Vec<str>>(key),
+        resolving_ctes: std.SecureMap.with_key<str, bool>(key),
+        imports: std.SecureMap.with_key<str, str>(key),
+        ctes: [],
+        next_table_id: 0u64,
+        next_expr_id: 0u64,
+        call_depth: 0u64,
+    }
+}
+
+priv fn Resolver.err(r: Resolver, code: str, msg: str, span: Span) -> PrqlError {
+    PrqlError.at(.Resolve, code, msg, span, r.src)
+}
+
+priv fn Resolver.fresh_table_name(mut r: Resolver) -> str {
+    let id: u64 = r.next_table_id
+    r.next_table_id += 1u64
+    "table_$id"
+}
+
+priv fn Resolver.fresh_expr_name(mut r: Resolver) -> str {
+    let id: u64 = r.next_expr_id
+    r.next_expr_id += 1u64
+    "_expr_$id"
+}
+
+// ---------------------------------------------------------------------------
+// Classification helpers for PRQL stdlib functions and expressions
+// ---------------------------------------------------------------------------
+
+priv fn strip_std_prefix(name: str) -> str {
+    if name.starts_with("std.") {
+        name[4u64..name.len()].clone()
+    } else {
+        name.clone()
+    }
+}
+
+priv fn canonical_std_func(name: str) -> Option<str> {
+    let s: str = strip_std_prefix(name)
+    if s == "min" || s == "max" || s == "sum" || s == "average" || s == "avg"
+        || s == "stddev" || s == "all" || s == "any" || s == "concat_array"
+        || s == "count" || s == "count_distinct"
+        || s == "lag" || s == "lead" || s == "first" || s == "last"
+        || s == "rank" || s == "rank_dense" || s == "row_number"
+        || s == "as" || s == "in" || s == "coalesce" || s == "regex_search"
+        || s == "read_csv" || s == "read_parquet" || s == "read_json"
+    {
+        if s == "avg" {
+            return .Some("std.average")
+        }
+        return .Some("std.$s")
+    }
+    if s.starts_with("math.") || s.starts_with("text.") || s.starts_with("date.") {
+        return .Some("std.$s")
+    }
+    .None
+}
+
+priv fn is_aggregate_func(canon: str) -> bool {
+    canon == "std.min" || canon == "std.max" || canon == "std.sum"
+        || canon == "std.average" || canon == "std.stddev" || canon == "std.all"
+        || canon == "std.any" || canon == "std.concat_array"
+        || canon == "std.count" || canon == "std.count_distinct"
+}
+
+priv fn is_window_only_func(canon: str) -> bool {
+    canon == "std.lag" || canon == "std.lead" || canon == "std.first"
+        || canon == "std.last" || canon == "std.rank" || canon == "std.rank_dense"
+        || canon == "std.row_number"
+}
+
+priv fn supports_window_frame(canon: str) -> bool {
+    canon == "std.min" || canon == "std.max" || canon == "std.sum"
+        || canon == "std.average" || canon == "std.stddev" || canon == "std.all"
+        || canon == "std.any" || canon == "std.concat_array"
+        || canon == "std.count" || canon == "std.count_distinct"
+        || canon == "std.first" || canon == "std.last"
+}
+
+priv fn expr_looks_like_relation(e: Expr, relations: std.SecureMap<str, Expr>, funcs: std.SecureMap<str, UserFunc>) -> bool {
+    match e.kind {
+        .Pipeline(stages) => {
+            if stages.is_empty() {
+                return false
+            }
+            expr_looks_like_relation(stages[0u64], relations, funcs)
+        },
+        .FuncCall { name, .. } => {
+            match name.view().kind {
+                .Ident(id) => {
+                    let j: str = id.joined()
+                    let s: str = strip_std_prefix(j)
+                    s == "from" || s == "from_text" || s == "read_csv"
+                        || s == "read_parquet" || s == "read_json"
+                },
+                _ => false,
+            }
+        },
+        .SString(_) => true,
+        .Ident(id) => {
+            let j: str = id.joined()
+            relations.contains(j)
+        },
+        _ => false,
+    }
+}
+
+/// Flatten a pipeline expression into its ordered list of stages.
+priv fn flatten_pipeline(move e: Expr) -> Vec<Expr> {
+    match e.kind {
+        .Pipeline(stages) => {
+            let out: Vec<Expr> = []
+            for st in stages {
+                let sub: Vec<Expr> = flatten_pipeline(st.clone())
+                for x in move sub {
+                    out.push(move x)
+                }
+            }
+            out
+        },
+        _ => {
+            let out: Vec<Expr> = []
+            out.push(move e)
+            out
+        },
+    }
+}
+
+/// Coerce an expression into a tuple list of items (a single item becomes a 1-element vec).
+priv fn expr_to_items(move e: Expr) -> Vec<Expr> {
+    if e.alias.is_none() {
+        if e.kind is .Tuple(items) {
+            return items.clone()
+        }
+    }
+    let out: Vec<Expr> = []
+    out.push(move e)
+    out
+}
+
+priv fn expr_contains_window(e: RqExpr) -> bool {
+    match e {
+        .Window { .. } => true,
+        .Binary { left, right, .. } => expr_contains_window(left.view()) || expr_contains_window(right.view()),
+        .Unary { expr, .. } => expr_contains_window(expr.view()),
+        .IsNull { expr, .. } => expr_contains_window(expr.view()),
+        .Between { expr, low, high } => {
+            expr_contains_window(expr.view()) || expr_contains_window(low.view()) || expr_contains_window(high.view())
+        },
+        .InList { expr, items, .. } => {
+            if expr_contains_window(expr.view()) {
+                return true
+            }
+            for it in items {
+                if expr_contains_window(it) {
+                    return true
+                }
+            }
+            false
+        },
+        .Case { branches, else_expr } => {
+            for br in branches {
+                if expr_contains_window(br.condition.view()) || expr_contains_window(br.value.view()) {
+                    return true
+                }
+            }
+            if else_expr is .Some(el) {
+                return expr_contains_window(el.view())
+            }
+            false
+        },
+        .Cast { expr, .. } => expr_contains_window(expr.view()),
+        .Call { args, .. } => {
+            for a in args {
+                if expr_contains_window(a) {
+                    return true
+                }
+            }
+            false
+        },
+        .SString(items) => {
+            for it in items {
+                if it is .Expr { expr, .. } {
+                    if expr_contains_window(expr.view()) {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn expr_references_window_col(e: Expr, cols: Vec<ColInfo>) -> bool {
+    match e.kind {
+        .Ident(id) => {
+            let nm: str = id.name()
+            for c in cols {
+                if c.name == nm && c.is_win {
+                    return true
+                }
+            }
+            false
+        },
+        .Unary { expr, .. } => expr_references_window_col(expr.view(), cols),
+        .Binary { left, right, .. } => {
+            expr_references_window_col(left.view(), cols) || expr_references_window_col(right.view(), cols)
+        },
+        .FuncCall { args, named_args, .. } => {
+            for a in args {
+                if expr_references_window_col(a, cols) {
+                    return true
+                }
+            }
+            for na in named_args {
+                if expr_references_window_col(na.value, cols) {
+                    return true
+                }
+            }
+            false
+        },
+        .Pipeline(stages) => {
+            for s in stages {
+                if expr_references_window_col(s, cols) {
+                    return true
+                }
+            }
+            false
+        },
+        .Tuple(items) | .Array(items) => {
+            for it in items {
+                if expr_references_window_col(it, cols) {
+                    return true
+                }
+            }
+            false
+        },
+        .Case(branches) => {
+            for br in branches {
+                if expr_references_window_col(br.condition.view(), cols)
+                    || expr_references_window_col(br.value.view(), cols)
+                {
+                    return true
+                }
+            }
+            false
+        },
+        .FString(items) | .SString(items) => {
+            for it in items {
+                if it is .Expr { expr, .. } {
+                    if expr_references_window_col(expr.view(), cols) {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn expr_references_derived_col(e: Expr, cols: Vec<ColInfo>) -> bool {
+    match e.kind {
+        .Ident(id) => {
+            let nm: str = id.name()
+            for c in cols {
+                if c.name == nm && c.expr.is_some() {
+                    return true
+                }
+            }
+            false
+        },
+        .Unary { expr, .. } => expr_references_derived_col(expr.view(), cols),
+        .Binary { left, right, .. } => {
+            expr_references_derived_col(left.view(), cols) || expr_references_derived_col(right.view(), cols)
+        },
+        .FuncCall { args, named_args, .. } => {
+            for a in args {
+                if expr_references_derived_col(a, cols) {
+                    return true
+                }
+            }
+            for na in named_args {
+                if expr_references_derived_col(na.value, cols) {
+                    return true
+                }
+            }
+            false
+        },
+        .Pipeline(stages) => {
+            for s in stages {
+                if expr_references_derived_col(s, cols) {
+                    return true
+                }
+            }
+            false
+        },
+        .Case(branches) => {
+            for br in branches {
+                if expr_references_derived_col(br.condition.view(), cols)
+                    || expr_references_derived_col(br.value.view(), cols)
+                {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AST Parameter Substitution for User-Defined Functions
+// ---------------------------------------------------------------------------
+
+priv fn substitute_expr(e: Expr, env: std.SecureMap<str, Expr>) -> Expr {
+    let new_kind: ExprKind = match e.kind {
+        .Ident(id) => {
+            // Check exact single ident or `_param.<name>`
+            if id.parts.len() == 1u64 {
+                if env.get_view(id.parts[0u64]) is .Some(bound) {
+                    let b: Expr = bound.to_owned()
+                    return Expr {
+                        kind: b.kind,
+                        span: e.span,
+                        alias: if e.alias.is_some() { e.alias.clone() } else { b.alias },
+                        doc_comment: e.doc_comment.clone(),
+                    }
+                }
+            } else if id.parts.len() >= 2u64 && id.parts[0u64] == "_param" {
+                if env.get_view(id.parts[1u64]) is .Some(bound) {
+                    if id.parts.len() == 2u64 {
+                        let b: Expr = bound.to_owned()
+                        return Expr {
+                            kind: b.kind,
+                            span: e.span,
+                            alias: if e.alias.is_some() { e.alias.clone() } else { b.alias },
+                            doc_comment: e.doc_comment.clone(),
+                        }
+                    }
+                    // `_param.tbl.col` -> `<bound_ident>.col`
+                    if bound.kind is .Ident(bid) {
+                        let parts: Vec<str> = bid.parts.clone()
+                        for k in 2u64..id.parts.len() {
+                            parts.push(id.parts[k].clone())
+                        }
+                        return Expr {
+                            kind: .Ident(Ident.from_parts(move parts)),
+                            span: e.span,
+                            alias: e.alias.clone(),
+                            doc_comment: e.doc_comment.clone(),
+                        }
+                    }
+                }
+            }
+            .Ident(id.clone())
+        },
+        .Literal(lit) => .Literal(lit.clone()),
+        .Param(p) => .Param(p.clone()),
+        .Internal(s) => .Internal(s.clone()),
+        .SString(items) => {
+            let out: Vec<InterpolateItem> = []
+            for it in items {
+                match it {
+                    .Text(s) => out.push(.Text(s.clone())),
+                    .Expr { expr, format } => {
+                        let sub: Expr = substitute_expr(expr.view(), env)
+                        out.push(.Expr { expr: Box.new(move sub), format: format.clone() })
+                    },
+                }
+            }
+            .SString(move out)
+        },
+        .FString(items) => {
+            let out: Vec<InterpolateItem> = []
+            for it in items {
+                match it {
+                    .Text(s) => out.push(.Text(s.clone())),
+                    .Expr { expr, format } => {
+                        let sub: Expr = substitute_expr(expr.view(), env)
+                        out.push(.Expr { expr: Box.new(move sub), format: format.clone() })
+                    },
+                }
+            }
+            .FString(move out)
+        },
+        .Unary { op, expr } => {
+            let sub: Expr = substitute_expr(expr.view(), env)
+            .Unary { op, expr: Box.new(move sub) }
+        },
+        .Binary { left, op, right } => {
+            let l: Expr = substitute_expr(left.view(), env)
+            let r: Expr = substitute_expr(right.view(), env)
+            .Binary { left: Box.new(move l), op, right: Box.new(move r) }
+        },
+        .Range(rng) => {
+            let st: Option<Box<Expr>> = match rng.start {
+                .Some(s) => .Some(Box.new(substitute_expr(s.view(), env))),
+                .None => .None,
+            }
+            let en: Option<Box<Expr>> = match rng.end {
+                .Some(s) => .Some(Box.new(substitute_expr(s.view(), env))),
+                .None => .None,
+            }
+            .Range(RangeExpr { start: move st, end: move en })
+        },
+        .Tuple(items) => {
+            let out: Vec<Expr> = []
+            for it in items {
+                out.push(substitute_expr(it, env))
+            }
+            .Tuple(move out)
+        },
+        .Array(items) => {
+            let out: Vec<Expr> = []
+            for it in items {
+                out.push(substitute_expr(it, env))
+            }
+            .Array(move out)
+        },
+        .Pipeline(stages) => {
+            let out: Vec<Expr> = []
+            for st in stages {
+                out.push(substitute_expr(st, env))
+            }
+            .Pipeline(move out)
+        },
+        .FuncCall { name, args, named_args } => {
+            let n2: Expr = substitute_expr(name.view(), env)
+            let a2: Vec<Expr> = []
+            for a in args {
+                a2.push(substitute_expr(a, env))
+            }
+            let na2: Vec<NamedArg> = []
+            for na in named_args {
+                na2.push(NamedArg { name: na.name.clone(), value: substitute_expr(na.value, env) })
+            }
+            .FuncCall { name: Box.new(move n2), args: move a2, named_args: move na2 }
+        },
+        .Func { params, named_params, return_ty, body } => {
+            // Respect lexical shadowing: clone env and remove params shadowed by this inner lambda.
+            let inner_env: std.SecureMap<str, Expr> = env.clone()
+            for p in params {
+                let _ = inner_env.remove(p.name)
+            }
+            for np in named_params {
+                let _ = inner_env.remove(np.name)
+            }
+            let b2: Expr = substitute_expr(body.view(), inner_env)
+            .Func {
+                params: params.clone(),
+                named_params: named_params.clone(),
+                return_ty: return_ty.clone(),
+                body: Box.new(move b2),
+            }
+        },
+        .Case(branches) => {
+            let out: Vec<SwitchCase> = []
+            for br in branches {
+                let c: Expr = substitute_expr(br.condition.view(), env)
+                let v: Expr = substitute_expr(br.value.view(), env)
+                out.push(SwitchCase { condition: Box.new(move c), value: Box.new(move v) })
+            }
+            .Case(move out)
+        },
+    }
+    Expr {
+        kind: move new_kind,
+        span: e.span,
+        alias: e.alias.clone(),
+        doc_comment: e.doc_comment.clone(),
+    }
+}
+
+priv fn find_dot(s: str) -> Option<u64> {
+    try { .Some(s.find(".")?) } catch { std.NotFound => .None }
+}
+
+priv fn Resolver.lookup_func(r: Resolver, name: str) -> Option<UserFunc> {
+    if r.funcs.get_view(name) is .Some(f) {
+        return .Some(f.to_owned())
+    }
+    // Try import alias expansion (e.g. `m.fn` where `import m = mymod`)
+    if find_dot(name) is .Some(dot) {
+        let prefix: str = name[0u64..dot].clone()
+        let rest: str = name[dot + 1u64..name.len()].clone()
+        if r.imports.get_view(prefix) is .Some(target) {
+            let full: str = "$target.$rest"
+            if r.funcs.get_view(full) is .Some(f2) {
+                return .Some(f2.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+priv fn Resolver.resolve_imported_name(r: Resolver, name: str) -> str {
+    if r.imports.get_view(name) is .Some(full) {
+        return full.to_owned()
+    }
+    if find_dot(name) is .Some(dot) {
+        let prefix: str = name[0u64..dot].clone()
+        let rest: str = name[dot + 1u64..name.len()].clone()
+        if r.imports.get_view(prefix) is .Some(target) {
+            return "$target.$rest"
+        }
+    }
+    name.clone()
+}
+
+priv fn Resolver.expand_user_func(
+    mut r: Resolver,
+    fn_name: str,
+    uf: UserFunc,
+    args: Vec<Expr>,
+    named_args: Vec<NamedArg>,
+    span: Span,
+) -> Expr fails { PrqlError } {
+    if r.call_depth >= MAX_RESOLVE_DEPTH {
+        fail r.err("E0299", "maximum function expansion depth exceeded while calling `$fn_name`", span)
+    }
+    if args.len() != uf.params.len() {
+        fail r.err(
+            "E0210",
+            "function `$fn_name` expects ${uf.params.len()} positional argument(s), got ${args.len()}",
+            span,
+        )
+    }
+    let env: std.SecureMap<str, Expr> = std.SecureMap.with_key<str, Expr>(r.key)
+    for i in 0u64..uf.params.len() {
+        env.insert(uf.params[i].name.clone(), args[i].clone())
+    }
+    // Populate named parameter defaults first
+    for np in uf.named_params {
+        if np.default_value is .Some(dv) {
+            env.insert(np.name.clone(), dv.view().to_owned())
+        }
+    }
+    // Apply caller-supplied named arguments
+    for na in named_args {
+        let known: bool = for np in uf.named_params {
+            if np.name == na.name {
+                break true
+            }
+        } else {
+            false
+        }
+        if !known {
+            fail r.err("E0211", "function `$fn_name` has no named parameter `${na.name}`", span)
+        }
+        env.insert(na.name.clone(), na.value.clone())
+    }
+    substitute_expr(uf.body, env)
+}
+
+// ---------------------------------------------------------------------------
+// `from_text` mini JSON / CSV literal relation parser (pure Blood)
+// ---------------------------------------------------------------------------
+
+priv fn skip_json_ws(bytes: [u8], start: u64) -> u64 {
+    let i: u64 = start
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn parse_json_str(src: str, bytes: [u8], start: u64, span: Span, err_src: str) -> (str, u64) fails { PrqlError } {
+    if start >= bytes.len() || bytes[start] != '"' {
+        fail PrqlError.at(.Resolve, "E0230", "expected JSON string in `from_text`", span, err_src)
+    }
+    let out: std.text.Builder = std.text.Builder.new()
+    let i: u64 = start + 1u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b == '"' {
+            return (out.finish(), i + 1u64)
+        }
+        if b == '\\' && i + 1u64 < bytes.len() {
+            let e: u8 = bytes[i + 1u64]
+            i += 2u64
+            if e == 'n' {
+                out.push_byte('\n')
+            } else if e == 'r' {
+                out.push_byte('\r')
+            } else if e == 't' {
+                out.push_byte('\t')
+            } else if e == '"' {
+                out.push_byte('"')
+            } else if e == '\\' {
+                out.push_byte('\\')
+            } else if e < 128u8 {
+                out.push_byte(e)
+            }
+        } else if b < 128u8 {
+            out.push_byte(b)
+            i += 1u64
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(src, i)
+            let _ = out.push_scalar(d.c)
+            i += d.len
+        }
+    }
+    fail PrqlError.at(.Resolve, "E0230", "unterminated JSON string in `from_text`", span, err_src)
+}
+
+priv fn parse_json_scalar(src: str, bytes: [u8], start: u64, span: Span, err_src: str) -> (RqExpr, u64) fails { PrqlError } {
+    let i: u64 = skip_json_ws(bytes, start)
+    if i >= bytes.len() {
+        fail PrqlError.at(.Resolve, "E0230", "unexpected end of JSON in `from_text`", span, err_src)
+    }
+    let b: u8 = bytes[i]
+    if b == '"' {
+        let (s, next): (str, u64) = parse_json_str(src, bytes, i, span, err_src)?
+        return (.Literal(.String(move s)), next)
+    }
+    if src.matches_at(i, "null") {
+        return (.Literal(.Null), i + 4u64)
+    }
+    if src.matches_at(i, "true") {
+        return (.Literal(.Boolean(true)), i + 4u64)
+    }
+    if src.matches_at(i, "false") {
+        return (.Literal(.Boolean(false)), i + 5u64)
+    }
+    // Number
+    let num_start: u64 = i
+    if bytes[i] == '-' {
+        i += 1u64
+    }
+    let is_f: bool = false
+    while i < bytes.len() && std.text.is_ascii_digit(bytes[i]) {
+        i += 1u64
+    }
+    if i < bytes.len() && bytes[i] == '.' {
+        is_f = true
+        i += 1u64
+        while i < bytes.len() && std.text.is_ascii_digit(bytes[i]) {
+            i += 1u64
+        }
+    }
+    if i == num_start {
+        fail PrqlError.at(.Resolve, "E0230", "unexpected token in `from_text` JSON value", span, err_src)
+    }
+    let raw: view str = src[num_start..i]
+    if is_f {
+        return (.Literal(.Float(raw.to_owned())), i)
+    }
+    let n: i64 = std.num.parse_i64(raw) catch {
+        std.Malformed { .. } => fail PrqlError.at(.Resolve, "E0230", "invalid integer in `from_text` JSON", span, err_src),
+        std.Overflow => fail PrqlError.at(.Resolve, "E0230", "integer overflow in `from_text` JSON", span, err_src),
+    }
+    (.Literal(.Integer(n)), i)
+}
+
+priv fn parse_from_text_json(text: str, span: Span, err_src: str) -> (Vec<str>, Vec<Vec<RqSelectItem>>) fails { PrqlError } {
+    let bytes: [u8] = text
+    let i: u64 = skip_json_ws(bytes, 0u64)
+    if i >= bytes.len() || bytes[i] != '{' {
+        fail PrqlError.at(.Resolve, "E0230", "`from_text format:json` expects a JSON object `{\"columns\": [...], \"data\": [...]}`", span, err_src)
+    }
+    i += 1u64
+    let col_names: Vec<str> = []
+    let raw_rows: Vec<Vec<RqExpr>> = []
+    while i < bytes.len() {
+        i = skip_json_ws(bytes, i)
+        if i < bytes.len() && bytes[i] == '}' {
+            break
+        }
+        let (key, after_key): (str, u64) = parse_json_str(text, bytes, i, span, err_src)?
+        i = skip_json_ws(bytes, after_key)
+        if i >= bytes.len() || bytes[i] != ':' {
+            fail PrqlError.at(.Resolve, "E0230", "expected `:` in `from_text` JSON object", span, err_src)
+        }
+        i = skip_json_ws(bytes, i + 1u64)
+        if key == "columns" {
+            if i >= bytes.len() || bytes[i] != '[' {
+                fail PrqlError.at(.Resolve, "E0230", "expected `[` for `columns` in `from_text` JSON", span, err_src)
+            }
+            i += 1u64
+            while i < bytes.len() {
+                i = skip_json_ws(bytes, i)
+                if i < bytes.len() && bytes[i] == ']' {
+                    i += 1u64
+                    break
+                }
+                let (cn, after_cn): (str, u64) = parse_json_str(text, bytes, i, span, err_src)?
+                col_names.push(move cn)
+                i = skip_json_ws(bytes, after_cn)
+                if i < bytes.len() && bytes[i] == ',' {
+                    i += 1u64
+                }
+            }
+        } else if key == "data" {
+            if i >= bytes.len() || bytes[i] != '[' {
+                fail PrqlError.at(.Resolve, "E0230", "expected `[` for `data` in `from_text` JSON", span, err_src)
+            }
+            i += 1u64
+            while i < bytes.len() {
+                i = skip_json_ws(bytes, i)
+                if i < bytes.len() && bytes[i] == ']' {
+                    i += 1u64
+                    break
+                }
+                if i >= bytes.len() || bytes[i] != '[' {
+                    fail PrqlError.at(.Resolve, "E0230", "expected row `[` in `from_text` JSON `data`", span, err_src)
+                }
+                i += 1u64
+                let row: Vec<RqExpr> = []
+                while i < bytes.len() {
+                    i = skip_json_ws(bytes, i)
+                    if i < bytes.len() && bytes[i] == ']' {
+                        i += 1u64
+                        break
+                    }
+                    let (val, after_v): (RqExpr, u64) = parse_json_scalar(text, bytes, i, span, err_src)?
+                    row.push(move val)
+                    i = skip_json_ws(bytes, after_v)
+                    if i < bytes.len() && bytes[i] == ',' {
+                        i += 1u64
+                    }
+                }
+                raw_rows.push(move row)
+                i = skip_json_ws(bytes, i)
+                if i < bytes.len() && bytes[i] == ',' {
+                    i += 1u64
+                }
+            }
+        } else {
+            fail PrqlError.at(.Resolve, "E0230", "unknown key `$key` in `from_text` JSON", span, err_src)
+        }
+        i = skip_json_ws(bytes, i)
+        if i < bytes.len() && bytes[i] == ',' {
+            i += 1u64
+        }
+    }
+    let rows: Vec<Vec<RqSelectItem>> = []
+    for r in raw_rows {
+        let items: Vec<RqSelectItem> = []
+        for k in 0u64..r.len() {
+            let al: Option<str> = if k < col_names.len() {
+                .Some(col_names[k].clone())
+            } else {
+                .None
+            }
+            items.push(.Expr { expr: r[k].clone(), alias: move al })
+        }
+        rows.push(move items)
+    }
+    (move col_names, move rows)
+}
+
+priv fn parse_from_text_csv(text: str, span: Span, err_src: str) -> (Vec<str>, Vec<Vec<RqSelectItem>>) fails { PrqlError } {
+    let raw_lines: Vec<str> = text.trim().lines()
+    if raw_lines.is_empty() {
+        fail PrqlError.at(.Resolve, "E0231", "`from_text format:csv` input is empty", span, err_src)
+    }
+    let header_parts: Vec<str> = raw_lines[0u64].split(",")
+    let col_names: Vec<str> = []
+    for h in header_parts {
+        col_names.push(h.trim())
+    }
+    let rows: Vec<Vec<RqSelectItem>> = []
+    for ridx in 1u64..raw_lines.len() {
+        let line: str = raw_lines[ridx].trim()
+        if line.is_empty() {
+            continue
+        }
+        let cells: Vec<str> = line.split(",")
+        let items: Vec<RqSelectItem> = []
+        for cidx in 0u64..cells.len() {
+            let cell: str = cells[cidx].trim()
+            let al: Option<str> = if cidx < col_names.len() {
+                .Some(col_names[cidx].clone())
+            } else {
+                .None
+            }
+            items.push(.Expr { expr: .Literal(.String(move cell)), alias: move al })
+        }
+        rows.push(move items)
+    }
+    (move col_names, move rows)
+}
+
+// ---------------------------------------------------------------------------
+// Pipeline State Helpers: Finalize & CTE Splitting
+// ---------------------------------------------------------------------------
+
+priv fn PipelineState.default_table(st: PipelineState) -> Option<str> {
+    if st.tables.is_empty() {
+        .None
+    } else {
+        .Some(st.tables[0u64].effective_name())
+    }
+}
+
+priv fn PipelineState.find_col(st: PipelineState, name: str) -> Option<ColInfo> {
+    // Search from most recent definition backwards so shadowed columns resolve to latest.
+    let n: u64 = st.cols.len()
+    let k: u64 = n
+    while k > 0u64 {
+        k -= 1u64
+        if st.cols[k].name == name {
+            return .Some(st.cols[k].clone())
+        }
+    }
+    .None
+}
+
+priv fn PipelineState.output_col_names(st: PipelineState) -> Vec<str> {
+    let names: Vec<str> = []
+    for c in st.cols {
+        names.push(c.name.clone())
+    }
+    names
+}
+
+priv fn PipelineState.finalize(st: PipelineState) -> RqRelation {
+    if st.non_select is .Some(rel) {
+        return rel.clone()
+    }
+    let sel: RqSelect = st.select.clone()
+    if sel.projection.is_empty() {
+        if st.has_wildcard || st.cols.is_empty() {
+            sel.projection.push(.Wildcard)
+        } else {
+            for c in st.cols {
+                sel.projection.push(.Expr {
+                    expr: .Ident { table: c.table.clone(), column: c.name.clone() },
+                    alias: .None,
+                })
+            }
+        }
+    }
+    .Select(move sel)
+}
+
+/// Materialize the current pipeline state into a CTE `table_k` and return a fresh
+/// `PipelineState` reading `FROM table_k`.
+priv fn Resolver.split_to_cte(mut r: Resolver, st: PipelineState) -> PipelineState {
+    let rel: RqRelation = st.finalize()
+    let cte_name: str = r.fresh_table_name()
+    r.ctes.push(RqCte {
+        name: cte_name.clone(),
+        recursive: false,
+        columns: [],
+        relation: move rel,
+    })
+
+    let next: PipelineState = PipelineState.empty()
+    let parts: Vec<str> = []
+    parts.push(cte_name.clone())
+    // Preserve explicit single-table alias (e.g. `from a=albums | take 10 | join ... | group {a.album_id}`)
+    let carried_alias: Option<str> = if st.tables.len() == 1u64 {
+        st.tables[0u64].alias.clone()
+    } else {
+        .None
+    }
+    let eff_tbl: str = match carried_alias {
+        .Some(al) => al.clone(),
+        .None => cte_name.clone(),
+    }
+    next.select.from = .Some(.Table { parts: move parts, alias: carried_alias.clone() })
+    next.tables.push(TableInfo { name: cte_name.clone(), alias: carried_alias })
+    // Preserve known column names as plain columns of the new CTE
+    for c in st.cols {
+        next.cols.push(ColInfo {
+            name: c.name.clone(),
+            table: .Some(eff_tbl.clone()),
+            expr: .None,
+            is_agg: false,
+            is_win: false,
+        })
+    }
+    next.has_wildcard = st.has_wildcard || next.cols.is_empty()
+    // Carry sort metadata rewritten to CTE columns when appropriate
+    for s in st.active_sort {
+        match s.expr {
+            .Ident { column, .. } => {
+                next.active_sort.push(RqSort {
+                    expr: .Ident { table: .None, column: column.clone() },
+                    direction: s.direction,
+                    nulls: s.nulls,
+                })
+            },
+            _ => {},
+        }
+    }
+    next
+}
+
+// ---------------------------------------------------------------------------
+// Scalar / Expression Resolution
+// ---------------------------------------------------------------------------
+
+priv fn wrap_agg_coalesce(canon: str, move call_expr: RqExpr) -> RqExpr {
+    if canon == "std.sum" {
+        let args: Vec<RqExpr> = []
+        args.push(move call_expr)
+        args.push(.Literal(.Integer(0i64)))
+        return .Call { name: "std.coalesce", args: move args }
+    }
+    if canon == "std.all" {
+        let args: Vec<RqExpr> = []
+        args.push(move call_expr)
+        args.push(.Literal(.Boolean(true)))
+        return .Call { name: "std.coalesce", args: move args }
+    }
+    if canon == "std.any" {
+        let args: Vec<RqExpr> = []
+        args.push(move call_expr)
+        args.push(.Literal(.Boolean(false)))
+        return .Call { name: "std.coalesce", args: move args }
+    }
+    if canon == "std.concat_array" {
+        let args: Vec<RqExpr> = []
+        args.push(move call_expr)
+        args.push(.Literal(.String("")))
+        return .Call { name: "std.coalesce", args: move args }
+    }
+    call_expr
+}
+
+priv fn make_window_expr(
+    canon: str,
+    move inner: RqExpr,
+    wctx: WindowCtx,
+    active_sort: Vec<RqSort>,
+) -> RqExpr {
+    let order_by: Vec<RqSort> = if !wctx.order_by.is_empty() {
+        wctx.order_by.clone()
+    } else {
+        active_sort.clone()
+    }
+    let frame_opt: Option<RqWindowFrame> = if supports_window_frame(canon) {
+        wctx.frame
+    } else {
+        .None
+    }
+    .Window {
+        expr: Box.new(move inner),
+        partition_by: wctx.partition_by.clone(),
+        order_by: move order_by,
+        frame: frame_opt,
+    }
+}
+
+priv fn Resolver.resolve_in_expr(
+    mut r: Resolver,
+    pattern: Expr,
+    move value_expr: RqExpr,
+    st: PipelineState,
+    ectx: ExprCtx,
+    span: Span,
+) -> RqExpr fails { PrqlError } {
+    match pattern.kind {
+        .Range(rng) => {
+            match (rng.start, rng.end) {
+                (.Some(lo_e), .Some(hi_e)) => {
+                    let lo: RqExpr = r.resolve_expr(lo_e.view(), st, ectx)?
+                    let hi: RqExpr = r.resolve_expr(hi_e.view(), st, ectx)?
+                    .Between { expr: Box.new(move value_expr), low: Box.new(move lo), high: Box.new(move hi) }
+                },
+                (.Some(lo_e), .None) => {
+                    let lo: RqExpr = r.resolve_expr(lo_e.view(), st, ectx)?
+                    .Binary { left: Box.new(move value_expr), op: .Gte, right: Box.new(move lo) }
+                },
+                (.None, .Some(hi_e)) => {
+                    let hi: RqExpr = r.resolve_expr(hi_e.view(), st, ectx)?
+                    .Binary { left: Box.new(move value_expr), op: .Lte, right: Box.new(move hi) }
+                },
+                (.None, .None) => .Literal(.Boolean(true)),
+            }
+        },
+        .Array(items) => {
+            if items.is_empty() {
+                return .Literal(.Boolean(false))
+            }
+            let rq_items: Vec<RqExpr> = []
+            for it in items {
+                rq_items.push(r.resolve_expr(it, st, ectx)?)
+            }
+            .InList { expr: Box.new(move value_expr), items: move rq_items, negated: false }
+        },
+        _ => fail r.err("E0215", "`in` expects a range (`a..b`) or array (`[a, b]`)", span),
+    }
+}
+
+priv fn Resolver.resolve_scalar_call(
+    mut r: Resolver,
+    fn_name_raw: str,
+    args: Vec<Expr>,
+    named_args: Vec<NamedArg>,
+    st: PipelineState,
+    ectx: ExprCtx,
+    span: Span,
+) -> RqExpr fails { PrqlError } {
+    let fn_name: str = r.resolve_imported_name(fn_name_raw)
+
+    // User-defined scalar function expansion
+    if r.lookup_func(fn_name) is .Some(uf) {
+        let expanded: Expr = r.expand_user_func(fn_name, uf, args, named_args, span)?
+        r.call_depth += 1u64
+        let res: RqExpr = r.resolve_expr(expanded, st, ectx)?
+        r.call_depth -= 1u64
+        return res
+    }
+
+    let canon_opt: Option<str> = canonical_std_func(fn_name)
+    let canon: str = match canon_opt {
+        .Some(c) => c,
+        .None => fn_name.clone(),
+    }
+
+    // Special: `as <type> <expr>` -> CAST(expr AS type)
+    if canon == "std.as" {
+        if args.len() != 2u64 {
+            fail r.err("E0212", "`as` expects 2 arguments (type and expression)", span)
+        }
+        let type_name: str = match args[0u64].kind {
+            .Ident(id) => id.joined(),
+            .Literal(.String(s)) => s.clone(),
+            _ => fail r.err("E0212", "`as` target type must be a type identifier", args[0u64].span),
+        }
+        let inner: RqExpr = r.resolve_expr(args[1u64], st, ectx)?
+        return .Cast { expr: Box.new(move inner), type_name: move type_name }
+    }
+
+    // Special: `in <pattern> <value>`
+    if canon == "std.in" {
+        if args.len() != 2u64 {
+            fail r.err("E0212", "`in` expects a range/array pattern and a value", span)
+        }
+        let val: RqExpr = r.resolve_expr(args[1u64], st, ectx)?
+        return r.resolve_in_expr(args[0u64], move val, st, ectx, span)?
+    }
+
+    // Special: `std.date.diff unit start end` (unit is an unquoted identifier like `day` or `month`)
+    if canon == "std.date.diff" {
+        if args.len() != 3u64 {
+            fail r.err("E0212", "`date.diff` expects 3 arguments (unit, start, end)", span)
+        }
+        let unit_str: str = match args[0u64].kind {
+            .Ident(id) => id.joined(),
+            .Literal(.String(s)) => s.clone(),
+            _ => fail r.err("E0212", "`date.diff` unit must be an identifier or string", args[0u64].span),
+        }
+        let start_e: RqExpr = r.resolve_expr(args[1u64], st, ectx)?
+        let end_e: RqExpr = r.resolve_expr(args[2u64], st, ectx)?
+        let rq_args: Vec<RqExpr> = []
+        rq_args.push(.Literal(.String(move unit_str)))
+        rq_args.push(move start_e)
+        rq_args.push(move end_e)
+        return .Call { name: "std.date.diff", args: move rq_args }
+    }
+
+    // Resolve all arguments
+    let rq_args: Vec<RqExpr> = []
+    for a in args {
+        // For `count this`, `row_number this`, `rank this`, `rank_dense this`: `this` is dummy relation arg
+        if canon == "std.count" || canon == "std.row_number" || canon == "std.rank" || canon == "std.rank_dense" {
+            if a.kind is .Ident(id) {
+                if id.parts.len() == 1u64 && id.parts[0u64] == "this" {
+                    continue
+                }
+            }
+        }
+        rq_args.push(r.resolve_expr(a, st, ectx)?)
+    }
+
+    // Window-only functions (`lag`, `lead`, `first`, `last`, `rank`, `rank_dense`, `row_number`)
+    if is_window_only_func(canon) {
+        let base_call: RqExpr = .Call { name: canon.clone(), args: move rq_args }
+        return make_window_expr(canon, move base_call, ectx.window, st.active_sort)
+    }
+
+    // Aggregate functions (`sum`, `count`, `average`, `min`, `max`, `stddev`, `any`, `all`, `concat_array`, `count_distinct`)
+    if is_aggregate_func(canon) {
+        let base_call: RqExpr = .Call { name: canon.clone(), args: move rq_args }
+        if ectx.window.active {
+            return make_window_expr(canon, move base_call, ectx.window, st.active_sort)
+        }
+        if ectx.in_aggregate || ectx.in_having {
+            return wrap_agg_coalesce(canon, move base_call)
+        }
+        // Aggregate function used inside `derive` without `aggregate` => window over partition/frame
+        return make_window_expr(canon, move base_call, ectx.window, st.active_sort)
+    }
+
+    .Call { name: move canon, args: move rq_args }
+}
+
+priv fn Resolver.resolve_expr(
+    mut r: Resolver,
+    e: Expr,
+    st: PipelineState,
+    ectx: ExprCtx,
+) -> RqExpr fails { PrqlError } {
+    match e.kind {
+        .Literal(lit) => .Literal(lit.clone()),
+        .Param(p) => .Param(p.clone()),
+        .Ident(id) => {
+            let joined: str = id.joined()
+            // Check scalar `let` bindings first (for unqualified names)
+            if id.parts.len() == 1u64 {
+                if r.scalars.get_view(joined) is .Some(bound) {
+                    if r.call_depth >= MAX_RESOLVE_DEPTH {
+                        fail r.err("E0299", "cyclic scalar binding `$joined`", e.span)
+                    }
+                    r.call_depth += 1u64
+                    let res: RqExpr = r.resolve_expr(bound.clone(), st, ectx)?
+                    r.call_depth -= 1u64
+                    return res
+                }
+                // Zero-arg stdlib constant/functions like `math.pi`, `date.now`
+                if joined == "this" {
+                    return .Ident { table: .None, column: "*" }
+                }
+                // Check if this refers to a derived column in the same SELECT stage
+                if st.find_col(joined) is .Some(ci) {
+                    if ci.expr is .Some(cexpr) {
+                        if !ci.is_win && (ectx.in_having || ectx.in_aggregate || !st.has_aggregate) {
+                            return cexpr.clone()
+                        }
+                    }
+                    if st.tables.len() > 1u64 && ci.table.is_some() {
+                        return .Ident { table: ci.table.clone(), column: ci.name.clone() }
+                    }
+                }
+                return .Ident { table: .None, column: joined }
+            }
+
+            // Qualified stdlib zero-arg functions: `math.pi`, `std.math.pi`, `date.now`, `std.date.now`
+            let imported: str = r.resolve_imported_name(joined)
+            let stripped: str = strip_std_prefix(imported)
+            if stripped == "math.pi" {
+                return .Call { name: "std.math.pi", args: [] }
+            }
+            if stripped == "date.now" {
+                return .Call { name: "std.date.now", args: [] }
+            }
+            if stripped == "prql.version" {
+                return .Literal(.String("0.1.0"))
+            }
+
+            // Qualified column reference: `this.col`, `that.col`, `alias.col`
+            let tbl_part: str = id.parts[0u64].clone()
+            let col_part: str = id.parts[id.parts.len() - 1u64].clone()
+            if tbl_part == "this" {
+                return .Ident { table: ectx.this_table.clone(), column: move col_part }
+            }
+            if tbl_part == "that" {
+                return .Ident { table: ectx.that_table.clone(), column: move col_part }
+            }
+            let omit_prefix: bool = st.tables.len() <= 1u64 && ectx.this_table.is_none() && ectx.that_table.is_none()
+            if omit_prefix {
+                // If table matches the sole table in scope, keep clean column name unless wildcard
+                if !st.tables.is_empty() && (st.tables[0u64].effective_name() == tbl_part || st.tables[0u64].name == tbl_part) {
+                    return .Ident { table: .None, column: move col_part }
+                }
+            }
+            .Ident { table: .Some(move tbl_part), column: move col_part }
+        },
+        .Unary { op, expr } => {
+            if op == .EqSelf {
+                // Self-equality `==col` inside join condition -> `this.col = that.col`
+                let col: str = match expr.view().kind {
+                    .Ident(id) => id.name(),
+                    _ => fail r.err("E0216", "self-equality `==` expects a column identifier", e.span),
+                }
+                let lhs: RqExpr = .Ident { table: ectx.this_table.clone(), column: col.clone() }
+                let rhs: RqExpr = .Ident { table: ectx.that_table.clone(), column: move col }
+                return .Binary { left: Box.new(move lhs), op: .Eq, right: Box.new(move rhs) }
+            }
+            let inner: RqExpr = r.resolve_expr(expr.view(), st, ectx)?
+            if op == .Add {
+                return inner
+            }
+            // Fold negative integer/float literals cleanly so `-13` is a single literal
+            if op == .Neg {
+                match inner {
+                    .Literal(.Integer(n)) => return .Literal(.Integer(0i64 - n)),
+                    .Literal(.Float(raw)) => {
+                        if raw.starts_with("-") {
+                            return .Literal(.Float(raw[1u64..raw.len()].clone()))
+                        }
+                        return .Literal(.Float("-$raw"))
+                    },
+                    _ => {},
+                }
+            }
+            .Unary { op, expr: Box.new(move inner) }
+        },
+        .Binary { left, op, right } => {
+            let l: RqExpr = r.resolve_expr(left.view(), st, ectx)?
+            let rv: RqExpr = r.resolve_expr(right.view(), st, ectx)?
+            // `x == null` -> `x IS NULL`, `x != null` -> `x IS NOT NULL`
+            if op == .Eq || op == .Ne {
+                let negated: bool = op == .Ne
+                if rv is .Literal(.Null) {
+                    return .IsNull { expr: Box.new(move l), negated }
+                }
+                if l is .Literal(.Null) {
+                    return .IsNull { expr: Box.new(move rv), negated }
+                }
+            }
+            // `a ?? b` -> `COALESCE(a, b)`
+            if op == .Coalesce {
+                let args: Vec<RqExpr> = []
+                args.push(move l)
+                args.push(move rv)
+                return .Call { name: "std.coalesce", args: move args }
+            }
+            // `a ~= pattern` -> `std.regex_search(a, pattern)`
+            if op == .RegexSearch {
+                let args: Vec<RqExpr> = []
+                args.push(move l)
+                args.push(move rv)
+                return .Call { name: "std.regex_search", args: move args }
+            }
+            // `a ** b` -> `std.math.pow(b, a)` (note PRQL std.math.pow has exponent first!)
+            if op == .Pow {
+                let args: Vec<RqExpr> = []
+                args.push(move rv)
+                args.push(move l)
+                return .Call { name: "std.math.pow", args: move args }
+            }
+            // `a >= lo && a <= hi` -> `a BETWEEN lo AND hi`
+            if op == .And {
+                if l is .Binary { left: al, op: .Gte, right: ar } && rv is .Binary { left: bl, op: .Lte, right: br } {
+                    if al.view() == bl.view() {
+                        return .Between {
+                            expr: Box.new(al.view().to_owned()),
+                            low: Box.new(ar.view().to_owned()),
+                            high: Box.new(br.view().to_owned()),
+                        }
+                    }
+                }
+            }
+            .Binary { left: Box.new(move l), op, right: Box.new(move rv) }
+        },
+        .FString(items) => {
+            if items.is_empty() {
+                return .Literal(.String(""))
+            }
+            let parts: Vec<RqExpr> = []
+            for it in items {
+                match it {
+                    .Text(s) => parts.push(.Literal(.String(s.clone()))),
+                    .Expr { expr, .. } => parts.push(r.resolve_expr(expr.view(), st, ectx)?),
+                }
+            }
+            if parts.len() == 1u64 {
+                let only: RqExpr = parts.pop() catch { std.NotFound => .Literal(.String("")) }
+                return only
+            }
+            .Call { name: "std.concat", args: move parts }
+        },
+        .SString(items) => {
+            let rq_items: Vec<RqInterpItem> = []
+            for it in items {
+                match it {
+                    .Text(s) => rq_items.push(.Text(s.clone())),
+                    .Expr { expr, format } => {
+                        let resolved: RqExpr = r.resolve_expr(expr.view(), st, ectx)?
+                        let prec: u8 = match format {
+                            .Some(fstr) => {
+                                let p: u64 = std.num.parse_u64(fstr) catch {
+                                    std.Malformed { .. } => 0u64,
+                                    std.Overflow => 0u64,
+                                }
+                                if p > 100u64 { 100u8 } else { p.to_u8() }
+                            },
+                            .None => 0u8,
+                        }
+                        rq_items.push(.Expr { expr: Box.new(move resolved), min_prec: prec })
+                    },
+                }
+            }
+            .SString(move rq_items)
+        },
+        .Case(cases) => {
+            if cases.is_empty() {
+                fail r.err("E0217", "`case [...]` must have at least one branch", e.span)
+            }
+            let branches: Vec<RqCaseBranch> = []
+            let else_expr: Option<Box<RqExpr>> = .None
+            let n: u64 = cases.len()
+            for i in 0u64..n {
+                let is_last: bool = i + 1u64 == n
+                let is_true_default: bool = is_last && (cases[i].condition.view().kind is .Literal(.Boolean(true)))
+                if is_true_default {
+                    let v: RqExpr = r.resolve_expr(cases[i].value.view(), st, ectx)?
+                    else_expr = .Some(Box.new(move v))
+                } else {
+                    let c: RqExpr = r.resolve_expr(cases[i].condition.view(), st, ectx)?
+                    let v: RqExpr = r.resolve_expr(cases[i].value.view(), st, ectx)?
+                    branches.push(RqCaseBranch { condition: Box.new(move c), value: Box.new(move v) })
+                }
+            }
+            if else_expr.is_none() {
+                else_expr = .Some(Box.new(.Literal(.Null)))
+            }
+            .Case { branches: move branches, else_expr: move else_expr }
+        },
+        .Array(items) => {
+            let out: Vec<RqExpr> = []
+            for it in items {
+                out.push(r.resolve_expr(it, st, ectx)?)
+            }
+            .Array(move out)
+        },
+        .Tuple(items) => {
+            // Tuple in join condition like `(==a, ==b)` combines with AND
+            if ectx.this_table.is_some() && ectx.that_table.is_some() && !items.is_empty() {
+                let acc: RqExpr = r.resolve_expr(items[0u64], st, ectx)?
+                for i in 1u64..items.len() {
+                    let next: RqExpr = r.resolve_expr(items[i], st, ectx)?
+                    acc = .Binary { left: Box.new(move acc), op: .And, right: Box.new(move next) }
+                }
+                return acc
+            }
+            if items.len() == 1u64 {
+                return r.resolve_expr(items[0u64], st, ectx)?
+            }
+            fail r.err("E0218", "unexpected tuple in scalar expression", e.span)
+        },
+        .Pipeline(stages) => {
+            // Scalar pipeline: `x | math.round 2 | math.abs` -> `math.abs (math.round 2 x)`
+            if stages.is_empty() {
+                fail r.err("E0219", "empty expression pipeline", e.span)
+            }
+            let acc: Expr = stages[0u64].clone()
+            for i in 1u64..stages.len() {
+                let stg: Expr = stages[i].clone()
+                acc = match stg.kind {
+                    .FuncCall { name, args, named_args } => {
+                        let new_args: Vec<Expr> = args.clone()
+                        new_args.push(move acc)
+                        Expr.new(
+                            .FuncCall { name: Box.new(name.view().to_owned()), args: move new_args, named_args: named_args.clone() },
+                            stg.span,
+                        )
+                    },
+                    .Ident(_) => {
+                        let stg_span: Span = stg.span
+                        let new_args: Vec<Expr> = []
+                        new_args.push(move acc)
+                        Expr.new(
+                            .FuncCall { name: Box.new(move stg), args: move new_args, named_args: [] },
+                            stg_span,
+                        )
+                    },
+                    _ => fail r.err("E0219", "invalid stage in scalar pipeline", stg.span),
+                }
+            }
+            r.resolve_expr(acc, st, ectx)?
+        },
+        .FuncCall { name, args, named_args } => {
+            let fn_name: str = match name.view().kind {
+                .Ident(id) => id.joined(),
+                _ => fail r.err("E0213", "function call target must be an identifier", name.view().span),
+            }
+            r.resolve_scalar_call(fn_name, args, named_args, st, ectx, e.span)?
+        },
+        .Range(_) => fail r.err("E0218", "range expression can only be used with `in`, `take`, or `window`", e.span),
+        .Func { .. } => fail r.err("E0218", "unexpected function value in scalar SQL expression", e.span),
+        .Internal(s) => fail r.err("E0218", "unexpected internal symbol `$s`", e.span),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sort / Take / Window Range Helpers
+// ---------------------------------------------------------------------------
+
+priv fn Resolver.resolve_sort_items(
+    mut r: Resolver,
+    arg: Expr,
+    named_args: Vec<NamedArg>,
+    st: PipelineState,
+    ectx: ExprCtx,
+) -> Vec<RqSort> fails { PrqlError } {
+    let nulls_order: NullsOrder = .Default
+    for na in named_args {
+        if na.name == "nulls" {
+            match na.value.kind {
+                .Ident(id) => {
+                    let s: str = id.joined()
+                    if s == "first" {
+                        nulls_order = .First
+                    } else if s == "last" {
+                        nulls_order = .Last
+                    } else {
+                        fail r.err("E0222", "`sort` `nulls:` expects `first` or `last`", na.value.span)
+                    }
+                },
+                _ => fail r.err("E0222", "`sort` `nulls:` expects `first` or `last`", na.value.span),
+            }
+        }
+    }
+    let items: Vec<Expr> = expr_to_items(arg.clone())
+    let out: Vec<RqSort> = []
+    for it in items {
+        // Expand `tracks.*` in sort when known columns exist
+        if it.kind is .Ident(id) {
+            if id.name() == "*" && !st.cols.is_empty() {
+                for c in st.cols {
+                    out.push(RqSort {
+                        expr: .Ident { table: .None, column: c.name.clone() },
+                        direction: .Asc,
+                        nulls: nulls_order,
+                    })
+                }
+                continue
+            }
+        }
+        let (dir, inner_e): (SortDirection, Expr) = match it.kind {
+            .Unary { op: .Neg, expr } => (.Desc, expr.view().to_owned()),
+            .Unary { op: .Add, expr } => (.Asc, expr.view().to_owned()),
+            _ => (.Asc, it.clone()),
+        }
+        let rq_e: RqExpr = r.resolve_expr(inner_e, st, ectx)?
+        out.push(RqSort { expr: move rq_e, direction: dir, nulls: nulls_order })
+    }
+    out
+}
+
+priv fn eval_const_i64(e: Expr, src: str) -> i64 fails { PrqlError } {
+    match e.kind {
+        .Literal(.Integer(n)) => n,
+        .Unary { op: .Neg, expr } => {
+            let v: i64 = eval_const_i64(expr.view(), src)?
+            0i64 - v
+        },
+        .Unary { op: .Add, expr } => eval_const_i64(expr.view(), src)?,
+        _ => fail PrqlError.at(.Resolve, "E0223", "expected integer literal", e.span, src),
+    }
+}
+
+priv fn parse_window_bound(opt: Option<Box<Expr>>, is_start: bool, src: str) -> RqWindowBound fails { PrqlError } {
+    match opt {
+        .None => if is_start { .UnboundedPreceding } else { .UnboundedFollowing },
+        .Some(be) => {
+            let n: i64 = eval_const_i64(be.view(), src)?
+            if n == 0i64 {
+                .CurrentRow
+            } else if n < 0i64 {
+                .Preceding(0i64 - n)
+            } else {
+                .Following(n)
+            }
+        },
+    }
+}
+
+priv fn combine_take_ranges(
+    cur_start: Option<i64>,
+    cur_end: Option<i64>,
+    new_start: Option<i64>,
+    new_end: Option<i64>,
+) -> (Option<i64>, Option<i64>) {
+    let base: i64 = cur_start ?? 1i64
+    let eff_start: Option<i64> = match (new_start, cur_start) {
+        (.Some(a), .Some(b)) => .Some(a + b - 1i64),
+        (.Some(a), .None) => .Some(a),
+        (.None, .Some(b)) => .Some(b),
+        (.None, .None) => .None,
+    }
+    let shifted_end: Option<i64> = match new_end {
+        .Some(b) => .Some(b + base - 1i64),
+        .None => .None,
+    }
+    let eff_end: Option<i64> = match (cur_end, shifted_end) {
+        (.Some(a), .Some(b)) => .Some(if a < b { a } else { b }),
+        (.Some(a), .None) => .Some(a),
+        (.None, .Some(b)) => .Some(b),
+        (.None, .None) => .None,
+    }
+    if eff_start is .Some(s) && eff_end is .Some(e) {
+        if e < s {
+            return (.None, .Some(0i64))
+        }
+    }
+    (eff_start, eff_end)
+}
+
+priv fn apply_take_bounds(mut st: PipelineState, start: Option<i64>, end: Option<i64>) {
+    let (s, e): (Option<i64>, Option<i64>) = combine_take_ranges(st.take_start, st.take_end, start, end)
+    st.take_start = s
+    st.take_end = e
+    let off: i64 = match s {
+        .Some(v) => if v > 1i64 { v - 1i64 } else { 0i64 },
+        .None => 0i64,
+    }
+    st.select.offset = if off > 0i64 { .Some(off) } else { .None }
+    st.select.limit = match e {
+        .Some(ev) => {
+            let lim: i64 = ev - off
+            .Some(if lim < 0i64 { 0i64 } else { lim })
+        },
+        .None => .None,
+    }
+    st.has_take = true
+}
+
+// ---------------------------------------------------------------------------
+// Named Relation (`let` / `into`) CTE Resolution
+// ---------------------------------------------------------------------------
+
+priv fn Resolver.ensure_named_cte(mut r: Resolver, name: str, span: Span) -> Option<Vec<str>> fails { PrqlError } {
+    if r.emitted_ctes.get_view(name) is .Some(cols) {
+        return .Some(cols.to_owned())
+    }
+    let rel_expr_opt: Option<Expr> = match r.relations.get_view(name) {
+        .Some(e) => .Some(e.to_owned()),
+        .None => .None,
+    }
+    let rel_expr: Expr = match rel_expr_opt {
+        .Some(e) => e,
+        .None => return .None,
+    }
+    if r.resolving_ctes.contains(name) {
+        fail r.err("E0298", "cyclic CTE reference `$name`", span)
+    }
+    r.resolving_ctes.insert(name.clone(), true)
+    let st: PipelineState = r.resolve_pipeline_expr(rel_expr)?
+    let col_names: Vec<str> = st.output_col_names()
+    let rel: RqRelation = st.finalize()
+    r.ctes.push(RqCte {
+        name: name.clone(),
+        recursive: false,
+        columns: [],
+        relation: move rel,
+    })
+    let _ = r.resolving_ctes.remove(name)
+    r.emitted_ctes.insert(name.clone(), col_names.clone())
+    .Some(move col_names)
+}
+
+// ---------------------------------------------------------------------------
+// Core Relational Transforms
+// ---------------------------------------------------------------------------
+
+priv fn Resolver.resolve_from_arg(mut r: Resolver, arg: Expr) -> PipelineState fails { PrqlError } {
+    let alias_opt: Option<str> = arg.alias.clone()
+    match arg.kind {
+        .Ident(id) => {
+            let joined: str = id.joined()
+            let st: PipelineState = PipelineState.empty()
+            // Check if this references a `let` / `into` CTE relation
+            if id.parts.len() == 1u64 {
+                if r.ensure_named_cte(joined, arg.span)? is .Some(cte_cols) {
+                    let parts: Vec<str> = []
+                    parts.push(joined.clone())
+                    st.select.from = .Some(.Table { parts: move parts, alias: alias_opt.clone() })
+                    let eff: str = match alias_opt {
+                        .Some(a) => a.clone(),
+                        .None => joined.clone(),
+                    }
+                    st.tables.push(TableInfo { name: joined.clone(), alias: alias_opt })
+                    for cn in cte_cols {
+                        st.cols.push(ColInfo {
+                            name: cn.clone(),
+                            table: .Some(eff.clone()),
+                            expr: .None,
+                            is_agg: false,
+                            is_win: false,
+                        })
+                    }
+                    st.has_wildcard = st.cols.is_empty()
+                    return st
+                }
+            }
+            let tbl_name: str = id.name()
+            st.select.from = .Some(.Table { parts: id.parts.clone(), alias: alias_opt.clone() })
+            st.tables.push(TableInfo { name: move tbl_name, alias: alias_opt })
+            st.has_wildcard = true
+            st
+        },
+        .Array(row_exprs) => {
+            // Inline relation: `from [{a = 1, b = "x"}, {a = 2, b = "y"}]`
+            if row_exprs.is_empty() {
+                fail r.err("E0232", "inline relation `from [...]` cannot be empty", arg.span)
+            }
+            let rows: Vec<Vec<RqSelectItem>> = []
+            let col_names: Vec<str> = []
+            let empty_st: PipelineState = PipelineState.empty()
+            let ectx: ExprCtx = ExprCtx.plain()
+            for ridx in 0u64..row_exprs.len() {
+                let row_items: Vec<Expr> = expr_to_items(row_exprs[ridx].clone())
+                let rq_row: Vec<RqSelectItem> = []
+                for it in row_items {
+                    let al: Option<str> = it.alias.clone()
+                    let val: RqExpr = r.resolve_expr(it, empty_st, ectx)?
+                    if ridx == 0u64 {
+                        if al is .Some(cn) {
+                            col_names.push(cn.clone())
+                        }
+                    }
+                    rq_row.push(.Expr { expr: move val, alias: move al })
+                }
+                rows.push(move rq_row)
+            }
+            let st: PipelineState = PipelineState.empty()
+            st.non_select = .Some(.Values { rows: move rows })
+            for cn in col_names {
+                st.cols.push(ColInfo {
+                    name: cn.clone(),
+                    table: .None,
+                    expr: .None,
+                    is_agg: false,
+                    is_win: false,
+                })
+            }
+            st
+        },
+        .SString(items) => {
+            let empty_st: PipelineState = PipelineState.empty()
+            let ectx: ExprCtx = ExprCtx.plain()
+            let resolved: RqExpr = r.resolve_expr(Expr.new(.SString(items.clone()), arg.span), empty_st, ectx)?
+            let rq_items: Vec<RqInterpItem> = match resolved {
+                .SString(its) => its,
+                _ => [],
+            }
+            let st: PipelineState = PipelineState.empty()
+            if alias_opt is .Some(al_name) {
+                st.select.from = .Some(.RawSql { items: move rq_items, alias: .Some(al_name.clone()) })
+                st.tables.push(TableInfo { name: al_name.clone(), alias: .Some(al_name.clone()) })
+                st.has_wildcard = true
+            } else {
+                st.non_select = .Some(.RawSql(move rq_items))
+                st.has_wildcard = true
+            }
+            st
+        },
+        .FuncCall { name, args, named_args } => {
+            let fn_nm: str = match name.view().kind {
+                .Ident(id) => strip_std_prefix(id.joined()),
+                _ => "",
+            }
+            if fn_nm == "read_csv" || fn_nm == "read_parquet" || fn_nm == "read_json" {
+                let empty_st: PipelineState = PipelineState.empty()
+                let ectx: ExprCtx = ExprCtx.plain()
+                let rq_args: Vec<RqExpr> = []
+                for a in args {
+                    rq_args.push(r.resolve_expr(a, empty_st, ectx)?)
+                }
+                let _ = named_args
+                let st: PipelineState = PipelineState.empty()
+                st.select.from = .Some(.TableFunc {
+                    name: "std.$fn_nm",
+                    args: move rq_args,
+                    alias: alias_opt.clone(),
+                })
+                st.tables.push(TableInfo { name: fn_nm, alias: alias_opt })
+                st.has_wildcard = true
+                return st
+            }
+            // Subpipeline passed to `from (...)`
+            let inner_st: PipelineState = r.resolve_pipeline_expr(arg)?
+            if alias_opt is .Some(al) {
+                let cte_st: PipelineState = r.split_to_cte(inner_st)
+                if cte_st.select.from is .Some(.Table { parts, .. }) {
+                    cte_st.select.from = .Some(.Table { parts: parts.clone(), alias: .Some(al.clone()) })
+                    cte_st.tables.clear()
+                    cte_st.tables.push(TableInfo { name: al.clone(), alias: .Some(al.clone()) })
+                }
+                return cte_st
+            }
+            inner_st
+        },
+        .Pipeline(_) => {
+            let inner_st: PipelineState = r.resolve_pipeline_expr(arg)?
+            if alias_opt is .Some(al) {
+                let cte_st: PipelineState = r.split_to_cte(inner_st)
+                if cte_st.select.from is .Some(.Table { parts, .. }) {
+                    cte_st.select.from = .Some(.Table { parts: parts.clone(), alias: .Some(al.clone()) })
+                    cte_st.tables.clear()
+                    cte_st.tables.push(TableInfo { name: al.clone(), alias: .Some(al.clone()) })
+                }
+                return cte_st
+            }
+            inner_st
+        },
+        _ => fail r.err("E0233", "unsupported relation source in `from`", arg.span),
+    }
+}
+
+priv fn Resolver.apply_derive(
+    mut r: Resolver,
+    move st: PipelineState,
+    arg: Expr,
+    wctx: WindowCtx,
+) -> PipelineState fails { PrqlError } {
+    if st.non_select.is_some() || st.has_take || st.has_aggregate || st.has_distinct {
+        st = r.split_to_cte(st)
+    }
+    let items: Vec<Expr> = expr_to_items(arg.clone())
+    // If any derive expression references a window column from the current stage, split first!
+    let needs_win_split: bool = for it in items {
+        if expr_references_window_col(it, st.cols) {
+            break true
+        }
+    } else {
+        false
+    }
+    if needs_win_split {
+        st = r.split_to_cte(st)
+    }
+
+    if st.select.projection.is_empty() && st.has_wildcard {
+        st.select.projection.push(.Wildcard)
+    }
+
+    let ectx: ExprCtx = ExprCtx {
+        in_aggregate: false,
+        window: wctx.clone(),
+        this_table: .None,
+        that_table: .None,
+        in_having: false,
+    }
+    for it in items {
+        let alias_opt: Option<str> = it.alias.clone()
+        let rq_e: RqExpr = r.resolve_expr(it, st, ectx)?
+        let is_w: bool = expr_contains_window(rq_e)
+        if is_w {
+            st.has_window = true
+        }
+        let col_name: str = match alias_opt {
+            .Some(a) => a.clone(),
+            .None => match rq_e {
+                .Ident { column, .. } => column.clone(),
+                _ => r.fresh_expr_name(),
+            },
+        }
+        st.select.projection.push(.Expr { expr: rq_e.clone(), alias: alias_opt.clone() })
+        st.cols.push(ColInfo {
+            name: move col_name,
+            table: .None,
+            expr: .Some(move rq_e),
+            is_agg: false,
+            is_win: is_w,
+        })
+    }
+    st
+}
+
+priv fn Resolver.apply_select(
+    mut r: Resolver,
+    move st: PipelineState,
+    arg: Expr,
+    wctx: WindowCtx,
+    span: Span,
+) -> PipelineState fails { PrqlError } {
+    if st.non_select.is_some() || st.has_aggregate || st.has_distinct {
+        st = r.split_to_cte(st)
+    }
+    let items: Vec<Expr> = expr_to_items(arg.clone())
+    // Check if `select` references window columns or follows `take` with a prior `select`
+    let refs_win: bool = for it in items {
+        if expr_references_window_col(it, st.cols) {
+            break true
+        }
+    } else {
+        false
+    }
+    if refs_win || (st.has_take && st.has_select) {
+        st = r.split_to_cte(st)
+    }
+
+    // Partition into excluded columns (`!col`) vs regular projection items
+    let excluded: Vec<str> = []
+    let regular: Vec<Expr> = []
+    for it in items {
+        if it.alias.is_none() {
+            if it.kind is .Unary { op: .Not, expr } {
+                if expr.view().kind is .Ident(id) {
+                    excluded.push(id.name())
+                    continue
+                }
+            }
+        }
+        regular.push(it.clone())
+    }
+
+    let new_proj: Vec<RqSelectItem> = []
+    let new_cols: Vec<ColInfo> = []
+    let new_wildcard: bool = false
+
+    // Handle column exclusions (`select {!a, !b}`)
+    if !excluded.is_empty() && regular.is_empty() {
+        if !st.has_wildcard && !st.cols.is_empty() {
+            for c in st.cols {
+                let skip: bool = for ex in excluded {
+                    if ex == c.name {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !skip {
+                    let expr_c: RqExpr = match c.expr {
+                        .Some(ce) => ce.clone(),
+                        .None => .Ident { table: c.table.clone(), column: c.name.clone() },
+                    }
+                    let al_c: Option<str> = if c.expr.is_some() { .Some(c.name.clone()) } else { .None }
+                    new_proj.push(.Expr { expr: expr_c.clone(), alias: move al_c })
+                    new_cols.push(c.clone())
+                }
+            }
+        } else if r.dialect is .DuckDb | .Snowflake | .BigQuery {
+            new_proj.push(.ExcludeWildcard { table: .None, excluded: move excluded })
+            new_wildcard = true
+        } else {
+            fail r.err(
+                "E0220",
+                "column exclusion `!col` on unknown table columns requires DuckDB, Snowflake, or BigQuery (or an explicit earlier `select`)",
+                span,
+            )
+        }
+        st.select.projection = move new_proj
+        st.cols = move new_cols
+        st.has_wildcard = new_wildcard
+        st.has_select = true
+        return st
+    }
+
+    let ectx: ExprCtx = ExprCtx {
+        in_aggregate: false,
+        window: wctx.clone(),
+        this_table: .None,
+        that_table: .None,
+        in_having: false,
+    }
+
+    for it in regular {
+        // Wildcard `t.*` or `*`
+        if it.alias.is_none() {
+            if it.kind is .Ident(id) {
+                if id.name() == "*" {
+                    if id.parts.len() == 1u64 || st.tables.len() <= 1u64 {
+                        new_proj.push(.Wildcard)
+                    } else {
+                        new_proj.push(.QualifiedWildcard(id.parts[0u64].clone()))
+                    }
+                    new_wildcard = true
+                    continue
+                }
+            }
+        }
+        let alias_opt: Option<str> = it.alias.clone()
+        let src_ident_name: Option<str> = match it.kind {
+            .Ident(id) => .Some(id.name()),
+            _ => .None,
+        }
+        let rq_e: RqExpr = r.resolve_expr(it, st, ectx)?
+        let is_w: bool = expr_contains_window(rq_e)
+        if is_w {
+            st.has_window = true
+        }
+        let target_name: Option<str> = match alias_opt {
+            .Some(a) => .Some(a.clone()),
+            .None => src_ident_name,
+        }
+        let col_name: str = match target_name {
+            .Some(a) => a.clone(),
+            .None => match rq_e {
+                .Ident { column, .. } => column.clone(),
+                _ => r.fresh_expr_name(),
+            },
+        }
+        // Only emit explicit AS alias when target name differs from plain column name
+        let emit_alias: Option<str> = match target_name {
+            .Some(a) => match rq_e {
+                .Ident { column, .. } if column == a => .None,
+                _ => .Some(a.clone()),
+            },
+            .None => .None,
+        }
+        new_proj.push(.Expr { expr: rq_e.clone(), alias: move emit_alias })
+        new_cols.push(ColInfo {
+            name: move col_name,
+            table: .None,
+            expr: if target_name.is_some() && !(rq_e is .Ident { .. }) { .Some(move rq_e) } else { .None },
+            is_agg: false,
+            is_win: is_w,
+        })
+    }
+
+    st.select.projection = move new_proj
+    st.cols = move new_cols
+    st.has_wildcard = new_wildcard
+    st.has_select = true
+    st
+}
+
+priv fn Resolver.apply_filter(mut r: Resolver, move st: PipelineState, cond_expr: Expr) -> PipelineState fails { PrqlError } {
+    // `filter` after `take`, `window`, `distinct`, or set-op MUST split into a CTE!
+    if st.non_select.is_some() || st.has_take || st.has_window || st.has_distinct {
+        st = r.split_to_cte(st)
+    }
+
+    // `filter` after `aggregate`: emits `HAVING`!
+    if st.has_aggregate {
+        let hctx: ExprCtx = ExprCtx {
+            in_aggregate: false,
+            window: WindowCtx.none(),
+            this_table: .None,
+            that_table: .None,
+            in_having: true,
+        }
+        let cond: RqExpr = r.resolve_expr(cond_expr, st, hctx)?
+        st.select.having = match st.select.having {
+            .Some(prev) => .Some(.Binary { left: Box.new(move prev), op: .And, right: Box.new(move cond) }),
+            .None => .Some(move cond),
+        }
+        return st
+    }
+
+    // If `select` already projected derived columns and `filter` references one of them,
+    // split to CTE so column aliases are cleanly in scope (matching upstream `text_module.prql`).
+    if st.has_select && expr_references_derived_col(cond_expr, st.cols) {
+        st = r.split_to_cte(st)
+    }
+
+    let ectx: ExprCtx = ExprCtx.plain()
+    let cond: RqExpr = r.resolve_expr(cond_expr, st, ectx)?
+    st.select.where_clause = match st.select.where_clause {
+        .Some(prev) => .Some(.Binary { left: Box.new(move prev), op: .And, right: Box.new(move cond) }),
+        .None => .Some(move cond),
+    }
+    st
+}
+
+priv fn Resolver.apply_aggregate(
+    mut r: Resolver,
+    move st: PipelineState,
+    group_keys: Vec<Expr>,
+    agg_arg: Expr,
+) -> PipelineState fails { PrqlError } {
+    if st.non_select.is_some() || st.has_aggregate || st.has_window || st.has_take || st.has_distinct {
+        st = r.split_to_cte(st)
+    }
+
+    let ectx_key: ExprCtx = ExprCtx.plain()
+    let ectx_agg: ExprCtx = ExprCtx {
+        in_aggregate: true,
+        window: WindowCtx.none(),
+        this_table: .None,
+        that_table: .None,
+        in_having: false,
+    }
+
+    let new_proj: Vec<RqSelectItem> = []
+    let new_cols: Vec<ColInfo> = []
+    let new_group: Vec<RqExpr> = []
+
+    // Emit group-by keys first into both SELECT and GROUP BY
+    for k in group_keys {
+        if k.kind is .Ident(id) {
+            if id.name() == "*" && !st.cols.is_empty() {
+                for c in st.cols {
+                    let ke: RqExpr = .Ident { table: c.table.clone(), column: c.name.clone() }
+                    new_group.push(ke.clone())
+                    new_proj.push(.Expr { expr: ke.clone(), alias: .None })
+                    new_cols.push(ColInfo {
+                        name: c.name.clone(),
+                        table: .None,
+                        expr: .Some(move ke),
+                        is_agg: false,
+                        is_win: false,
+                    })
+                }
+                continue
+            }
+        }
+        let al_opt: Option<str> = k.alias.clone()
+        let key_col_name: Option<str> = match k.kind {
+            .Ident(id) => .Some(id.name()),
+            _ => .None,
+        }
+        let rq_k: RqExpr = r.resolve_expr(k, st, ectx_key)?
+        new_group.push(rq_k.clone())
+        let eff_name: str = match al_opt {
+            .Some(a) => a.clone(),
+            .None => match key_col_name {
+                .Some(kn) => kn.clone(),
+                .None => r.fresh_expr_name(),
+            },
+        }
+        let emit_alias: Option<str> = match rq_k {
+            .Ident { column, .. } if column == eff_name => .None,
+            _ => .Some(eff_name.clone()),
+        }
+        new_proj.push(.Expr { expr: rq_k.clone(), alias: move emit_alias })
+        new_cols.push(ColInfo {
+            name: move eff_name,
+            table: .None,
+            expr: .Some(move rq_k),
+            is_agg: false,
+            is_win: false,
+        })
+    }
+
+    // Emit aggregate expressions
+    let agg_items: Vec<Expr> = expr_to_items(agg_arg.clone())
+    for it in agg_items {
+        let al_opt: Option<str> = it.alias.clone()
+        let rq_a: RqExpr = r.resolve_expr(it, st, ectx_agg)?
+        let col_name: str = match al_opt {
+            .Some(a) => a.clone(),
+            .None => r.fresh_expr_name(),
+        }
+        new_proj.push(.Expr { expr: rq_a.clone(), alias: al_opt })
+        new_cols.push(ColInfo {
+            name: move col_name,
+            table: .None,
+            expr: .Some(move rq_a),
+            is_agg: true,
+            is_win: false,
+        })
+    }
+
+    st.select.projection = move new_proj
+    st.select.group_by = move new_group
+    st.cols = move new_cols
+    st.has_aggregate = true
+    st.has_select = true
+    st.has_wildcard = false
+    st
+}
+
+priv fn stage_call_name(e: Expr) -> Option<str> {
+    match e.kind {
+        .FuncCall { name, .. } => match name.view().kind {
+            .Ident(id) => .Some(strip_std_prefix(id.joined())),
+            _ => .None,
+        },
+        .Ident(id) => .Some(strip_std_prefix(id.joined())),
+        _ => .None,
+    }
+}
+
+priv fn Resolver.apply_window(
+    mut r: Resolver,
+    move st: PipelineState,
+    named_args: Vec<NamedArg>,
+    body_arg: Expr,
+    partition_by: Vec<RqExpr>,
+    order_by: Vec<RqSort>,
+    span: Span,
+) -> PipelineState fails { PrqlError } {
+    if st.non_select.is_some() || st.has_aggregate || st.has_take || st.has_distinct {
+        st = r.split_to_cte(st)
+    }
+
+    let expanding: bool = false
+    let rolling: i64 = 0i64
+    let rows_frame: Option<RqWindowFrame> = .None
+    let range_frame: Option<RqWindowFrame> = .None
+
+    for na in named_args {
+        if na.name == "expanding" {
+            match na.value.kind {
+                .Literal(.Boolean(b)) => expanding = b,
+                _ => fail r.err("E0224", "`window` `expanding:` expects a boolean", na.value.span),
+            }
+        } else if na.name == "rolling" {
+            rolling = eval_const_i64(na.value, r.src)?
+            if rolling <= 0i64 {
+                fail r.err("E0224", "`window` `rolling:` expects a positive integer", na.value.span)
+            }
+        } else if na.name == "rows" {
+            match na.value.kind {
+                .Range(rng) => {
+                    let s: RqWindowBound = parse_window_bound(rng.start, true, r.src)?
+                    let e: RqWindowBound = parse_window_bound(rng.end, false, r.src)?
+                    rows_frame = .Some(RqWindowFrame { kind: .Rows, start: s, end: e })
+                },
+                _ => fail r.err("E0224", "`window` `rows:` expects a range (e.g. `..0`, `-3..0`)", na.value.span),
+            }
+        } else if na.name == "range" {
+            match na.value.kind {
+                .Range(rng) => {
+                    let s: RqWindowBound = parse_window_bound(rng.start, true, r.src)?
+                    let e: RqWindowBound = parse_window_bound(rng.end, false, r.src)?
+                    range_frame = .Some(RqWindowFrame { kind: .Range, start: s, end: e })
+                },
+                _ => fail r.err("E0224", "`window` `range:` expects a range", na.value.span),
+            }
+        } else {
+            fail r.err("E0224", "unknown `window` argument `${na.name}`", span)
+        }
+    }
+
+    let frame_opt: Option<RqWindowFrame> = if expanding {
+        .Some(RqWindowFrame { kind: .Rows, start: .UnboundedPreceding, end: .CurrentRow })
+    } else if rolling > 0i64 {
+        let start_b: RqWindowBound = if rolling == 1i64 { .CurrentRow } else { .Preceding(rolling - 1i64) }
+        .Some(RqWindowFrame { kind: .Rows, start: start_b, end: .CurrentRow })
+    } else if rows_frame.is_some() {
+        rows_frame
+    } else if range_frame.is_some() {
+        range_frame
+    } else {
+        .None
+    }
+
+    let wctx: WindowCtx = WindowCtx {
+        active: true,
+        partition_by: partition_by.clone(),
+        order_by: if !order_by.is_empty() { order_by.clone() } else { st.active_sort.clone() },
+        frame: frame_opt,
+    }
+
+    let stages: Vec<Expr> = flatten_pipeline(body_arg.clone())
+    for stage in move stages {
+        match stage.kind {
+            .FuncCall { name, args, .. } => {
+                let cname: str = match name.view().kind {
+                    .Ident(id) => strip_std_prefix(id.joined()),
+                    _ => fail r.err("E0225", "expected transform inside `window (...)`", stage.span),
+                }
+                if cname == "derive" && args.len() == 1u64 {
+                    st = r.apply_derive(move st, args[0u64].clone(), wctx)?
+                } else if cname == "select" && args.len() == 1u64 {
+                    st = r.apply_select(move st, args[0u64].clone(), wctx, stage.span)?
+                } else {
+                    fail r.err("E0225", "unsupported transform `$cname` inside `window (...)`", stage.span)
+                }
+            },
+            _ => fail r.err("E0225", "expected `derive` or `select` inside `window (...)`", stage.span),
+        }
+    }
+    st
+}
+
+priv fn Resolver.apply_group(
+    mut r: Resolver,
+    move st: PipelineState,
+    by_arg: Expr,
+    body_arg: Expr,
+) -> PipelineState fails { PrqlError } {
+    if st.non_select.is_some() || st.has_aggregate || st.has_take || st.has_distinct {
+        st = r.split_to_cte(st)
+    }
+
+    let key_exprs: Vec<Expr> = expr_to_items(by_arg.clone())
+    let stages: Vec<Expr> = flatten_pipeline(body_arg.clone())
+
+    // Detect if the group pipeline ends with an `aggregate`
+    let has_agg: bool = for s in stages {
+        if stage_call_name(s) is .Some(nm) {
+            if nm == "aggregate" {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+
+    if has_agg {
+        // Run pre-aggregate transforms (e.g. `derive total = a * b`), then aggregate!
+        for s in move stages {
+            match s.kind {
+                .FuncCall { name, args, .. } => {
+                    let nm: str = match name.view().kind {
+                        .Ident(id) => strip_std_prefix(id.joined()),
+                        _ => "",
+                    }
+                    if nm == "aggregate" && args.len() == 1u64 {
+                        st = r.apply_aggregate(move st, key_exprs, args[0u64].clone())?
+                    } else if nm == "derive" && args.len() == 1u64 {
+                        // Record derived formulas in `st.cols` so `aggregate` can inline them cleanly!
+                        let ditems: Vec<Expr> = expr_to_items(args[0u64].clone())
+                        let ectx: ExprCtx = ExprCtx.plain()
+                        for di in ditems {
+                            let al: Option<str> = di.alias.clone()
+                            let rq_d: RqExpr = r.resolve_expr(di, st, ectx)?
+                            let cn: str = al ?? r.fresh_expr_name()
+                            st.cols.push(ColInfo {
+                                name: move cn,
+                                table: .None,
+                                expr: .Some(move rq_d),
+                                is_agg: false,
+                                is_win: false,
+                            })
+                        }
+                    } else {
+                        st = r.apply_stage(move st, s)?
+                    }
+                },
+                _ => st = r.apply_stage(move st, s)?,
+            }
+        }
+        return st
+    }
+
+    // Check for `group k (take 1)` deduplication (`SELECT DISTINCT` or `DISTINCT ON`)
+    if stages.len() == 1u64 {
+        if stages[0u64].kind is .FuncCall { name, args, .. } {
+            let nm: str = match name.view().kind {
+                .Ident(id) => strip_std_prefix(id.joined()),
+                _ => "",
+            }
+            if nm == "take" && args.len() == 1u64 {
+                if args[0u64].kind is .Literal(.Integer(1i64)) {
+                    let is_all_cols: bool = false
+                    if key_exprs.len() == 1u64 {
+                        if key_exprs[0u64].kind is .Ident(id) {
+                            if id.name() == "*" {
+                                is_all_cols = true
+                            }
+                        }
+                    }
+                    if !is_all_cols && !st.has_wildcard && key_exprs.len() == st.cols.len() {
+                        is_all_cols = true
+                    }
+                    if is_all_cols {
+                        st.select.distinct = true
+                        st.has_distinct = true
+                        return st
+                    }
+                    // Dialect with native `DISTINCT ON` (Postgres, DuckDB, ClickHouse)
+                    if r.dialect is .Postgres | .DuckDb | .ClickHouse {
+                        let ectx: ExprCtx = ExprCtx.plain()
+                        let d_on: Vec<RqExpr> = []
+                        for k in key_exprs {
+                            d_on.push(r.resolve_expr(k, st, ectx)?)
+                        }
+                        st.select.distinct_on = move d_on
+                        st.has_distinct = true
+                        return st
+                    }
+                }
+            }
+        }
+    }
+
+    // Partitioned window / top-N per group: `group k (sort s | derive {...} | window ... | take N)`
+    let ectx_k: ExprCtx = ExprCtx.plain()
+    let part_by: Vec<RqExpr> = []
+    for k in key_exprs {
+        if k.kind is .Ident(id) {
+            if id.name() == "*" && !st.cols.is_empty() {
+                for c in st.cols {
+                    part_by.push(.Ident { table: c.table.clone(), column: c.name.clone() })
+                }
+                continue
+            }
+        }
+        part_by.push(r.resolve_expr(k, st, ectx_k)?)
+    }
+
+    let win_sort: Vec<RqSort> = []
+    for s in move stages {
+        match s.kind {
+            .FuncCall { name, args, named_args } => {
+                let nm: str = match name.view().kind {
+                    .Ident(id) => strip_std_prefix(id.joined()),
+                    _ => "",
+                }
+                if nm == "sort" && args.len() == 1u64 {
+                    win_sort = r.resolve_sort_items(args[0u64].clone(), named_args, st, ectx_k)?
+                } else if nm == "window" && args.len() == 1u64 {
+                    st = r.apply_window(move st, named_args, args[0u64].clone(), part_by.clone(), win_sort.clone(), s.span)?
+                } else if nm == "derive" && args.len() == 1u64 {
+                    let frame_default: Option<RqWindowFrame> = if win_sort.is_empty() {
+                        .None
+                    } else {
+                        .Some(RqWindowFrame { kind: .Rows, start: .UnboundedPreceding, end: .UnboundedFollowing })
+                    }
+                    let wctx: WindowCtx = WindowCtx {
+                        active: true,
+                        partition_by: part_by.clone(),
+                        order_by: win_sort.clone(),
+                        frame: frame_default,
+                    }
+                    st = r.apply_derive(move st, args[0u64].clone(), wctx)?
+                } else if nm == "take" && args.len() == 1u64 {
+                    // Check `DISTINCT ON` shortcut for `group k (sort s | take 1)` on Postgres/DuckDB/ClickHouse
+                    let is_take_one: bool = args[0u64].kind is .Literal(.Integer(1i64))
+                    if is_take_one && !st.has_window && (r.dialect is .Postgres | .DuckDb | .ClickHouse) {
+                        st.select.distinct_on = part_by.clone()
+                        let ord: Vec<RqSort> = []
+                        for p in part_by {
+                            ord.push(RqSort { expr: p.clone(), direction: .Asc, nulls: .Default })
+                        }
+                        for ws in win_sort {
+                            ord.push(ws.clone())
+                        }
+                        st.select.order_by = move ord
+                        st.has_distinct = true
+                    } else {
+                        // General partitioned top-N via `ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...)`
+                        let rn_col: str = r.fresh_expr_name()
+                        if st.select.projection.is_empty() && st.has_wildcard {
+                            st.select.projection.push(.Wildcard)
+                        }
+                        let rn_expr: RqExpr = .Window {
+                            expr: Box.new(.Call { name: "std.row_number", args: [] }),
+                            partition_by: part_by.clone(),
+                            order_by: win_sort.clone(),
+                            frame: .None,
+                        }
+                        st.select.projection.push(.Expr { expr: move rn_expr, alias: .Some(rn_col.clone()) })
+                        st.has_window = true
+                        st = r.split_to_cte(st)
+                        // Filter `_expr_k` by the take bound
+                        let cond: RqExpr = match args[0u64].kind {
+                            .Literal(.Integer(n)) => .Binary {
+                                left: Box.new(.Ident { table: .None, column: rn_col.clone() }),
+                                op: .Lte,
+                                right: Box.new(.Literal(.Integer(n))),
+                            },
+                            .Range(rng) => {
+                                let rn_id: RqExpr = .Ident { table: .None, column: rn_col.clone() }
+                                match (rng.start, rng.end) {
+                                    (.Some(a), .Some(b)) => {
+                                        let lo: i64 = eval_const_i64(a.view(), r.src)?
+                                        let hi: i64 = eval_const_i64(b.view(), r.src)?
+                                        .Between {
+                                            expr: Box.new(move rn_id),
+                                            low: Box.new(.Literal(.Integer(lo))),
+                                            high: Box.new(.Literal(.Integer(hi))),
+                                        }
+                                    },
+                                    (.Some(a), .None) => {
+                                        let lo: i64 = eval_const_i64(a.view(), r.src)?
+                                        .Binary { left: Box.new(move rn_id), op: .Gte, right: Box.new(.Literal(.Integer(lo))) }
+                                    },
+                                    (.None, .Some(b)) => {
+                                        let hi: i64 = eval_const_i64(b.view(), r.src)?
+                                        .Binary { left: Box.new(move rn_id), op: .Lte, right: Box.new(.Literal(.Integer(hi))) }
+                                    },
+                                    (.None, .None) => .Literal(.Boolean(true)),
+                                }
+                            },
+                            _ => fail r.err("E0226", "`take` inside `group` expects an integer or range", args[0u64].span),
+                        }
+                        st.select.where_clause = match st.select.where_clause {
+                            .Some(prev) => .Some(.Binary { left: Box.new(move prev), op: .And, right: Box.new(move cond) }),
+                            .None => .Some(move cond),
+                        }
+                    }
+                } else {
+                    st = r.apply_stage(move st, s)?
+                }
+            },
+            _ => st = r.apply_stage(move st, s)?,
+        }
+    }
+    st
+}
+
+priv fn Resolver.apply_join(
+    mut r: Resolver,
+    move st: PipelineState,
+    named_args: Vec<NamedArg>,
+    with_arg: Expr,
+    cond_arg: Expr,
+    span: Span,
+) -> PipelineState fails { PrqlError } {
+    let side: JoinSide = .Inner
+    for na in named_args {
+        if na.name == "side" {
+            match na.value.kind {
+                .Ident(id) => {
+                    let s: str = id.joined()
+                    if s == "inner" {
+                        side = .Inner
+                    } else if s == "left" {
+                        side = .Left
+                    } else if s == "right" {
+                        side = .Right
+                    } else if s == "full" {
+                        side = .Full
+                    } else {
+                        fail r.err("E0227", "unknown join side `$s` (expected inner, left, right, or full)", na.value.span)
+                    }
+                },
+                _ => fail r.err("E0227", "`join` `side:` expects inner, left, right, or full", na.value.span),
+            }
+        } else {
+            fail r.err("E0227", "unknown `join` argument `${na.name}`", span)
+        }
+    }
+
+    // Split left side into a CTE when it already has take, aggregate, window, distinct, sort, or where+select
+    let left_needs_cte: bool = st.non_select.is_some()
+        || st.has_take
+        || st.has_aggregate
+        || st.has_window
+        || st.has_distinct
+        || st.has_sort
+        || st.has_select
+    if left_needs_cte {
+        st = r.split_to_cte(st)
+    }
+
+    let left_alias: Option<str> = st.default_table()
+    let right_alias_opt: Option<str> = with_arg.alias.clone()
+    let (right_ref, right_eff_name): (RqTableRef, str) = match with_arg.kind {
+        .Ident(id) => {
+            let joined: str = id.joined()
+            if id.parts.len() == 1u64 {
+                let _ = r.ensure_named_cte(joined, with_arg.span)?
+            }
+            let eff: str = match right_alias_opt {
+                .Some(a) => a.clone(),
+                .None => id.name(),
+            }
+            (.Table { parts: id.parts.clone(), alias: right_alias_opt.clone() }, move eff)
+        },
+        _ => {
+            // Complex right-hand pipeline: materialize into a CTE `table_k`
+            let right_st: PipelineState = r.resolve_pipeline_expr(with_arg)?
+            let cte_name: str = r.fresh_table_name()
+            r.ctes.push(RqCte {
+                name: cte_name.clone(),
+                recursive: false,
+                columns: [],
+                relation: right_st.finalize(),
+            })
+            let parts: Vec<str> = []
+            parts.push(cte_name.clone())
+            let eff: str = match right_alias_opt {
+                .Some(a) => a.clone(),
+                .None => cte_name.clone(),
+            }
+            (.Table { parts: move parts, alias: right_alias_opt.clone() }, move eff)
+        },
+    }
+
+    st.tables.push(TableInfo { name: right_eff_name.clone(), alias: right_alias_opt })
+
+    let jctx: ExprCtx = ExprCtx {
+        in_aggregate: false,
+        window: WindowCtx.none(),
+        this_table: left_alias,
+        that_table: .Some(move right_eff_name),
+        in_having: false,
+    }
+    let cond: RqExpr = r.resolve_expr(cond_arg, st, jctx)?
+    st.select.joins.push(RqJoin {
+        side,
+        table: move right_ref,
+        condition: move cond,
+    })
+    st
+}
+
+priv fn relation_needs_setop_cte(rel: RqRelation) -> bool {
+    match rel {
+        .Select(s) => !s.order_by.is_empty() || s.limit.is_some() || s.offset.is_some(),
+        .Values { .. } => true,
+        .SetOp { .. } => true,
+        .RawSql(_) => true,
+    }
+}
+
+priv fn Resolver.wrap_rel_for_setop(mut r: Resolver, move rel: RqRelation) -> RqRelation {
+    if !relation_needs_setop_cte(rel) {
+        return rel
+    }
+    let cte_name: str = r.fresh_table_name()
+    r.ctes.push(RqCte {
+        name: cte_name.clone(),
+        recursive: false,
+        columns: [],
+        relation: move rel,
+    })
+    let sel: RqSelect = RqSelect.empty()
+    sel.projection.push(.Wildcard)
+    let parts: Vec<str> = []
+    parts.push(move cte_name)
+    sel.from = .Some(.Table { parts: move parts, alias: .None })
+    .Select(move sel)
+}
+
+priv fn Resolver.apply_set_op(
+    mut r: Resolver,
+    st: PipelineState,
+    op: RqSetOpKind,
+    distinct: bool,
+    other_arg: Expr,
+) -> PipelineState fails { PrqlError } {
+    let left_rel: RqRelation = r.wrap_rel_for_setop(st.finalize())
+    let right_st: PipelineState = r.resolve_pipeline_expr(other_arg)?
+    let right_rel: RqRelation = r.wrap_rel_for_setop(right_st.finalize())
+
+    let next: PipelineState = PipelineState.empty()
+    next.non_select = .Some(.SetOp {
+        op,
+        distinct,
+        left: Box.new(move left_rel),
+        right: Box.new(move right_rel),
+        order_by: [],
+        limit: .None,
+        offset: .None,
+    })
+    next.cols = st.cols.clone()
+    next.has_wildcard = st.has_wildcard
+    next
+}
+
+priv fn Resolver.apply_loop(
+    mut r: Resolver,
+    st: PipelineState,
+    step_arg: Expr,
+) -> PipelineState fails { PrqlError } {
+    let base_cols: Vec<str> = st.output_col_names()
+    let base_rel: RqRelation = st.finalize()
+    let rec_name: str = r.fresh_table_name()
+
+    // Build initial pipeline state for the recursive step reading `FROM rec_name`
+    let step_st: PipelineState = PipelineState.empty()
+    let parts: Vec<str> = []
+    parts.push(rec_name.clone())
+    step_st.select.from = .Some(.Table { parts: move parts, alias: .None })
+    step_st.tables.push(TableInfo { name: rec_name.clone(), alias: .None })
+    for cn in base_cols {
+        step_st.cols.push(ColInfo {
+            name: cn.clone(),
+            table: .Some(rec_name.clone()),
+            expr: .None,
+            is_agg: false,
+            is_win: false,
+        })
+    }
+    step_st.has_wildcard = base_cols.is_empty()
+
+    let step_stages: Vec<Expr> = flatten_pipeline(step_arg.clone())
+    for stage in step_stages {
+        step_st = r.apply_stage(move step_st, stage)?
+    }
+    let step_rel: RqRelation = step_st.finalize()
+
+    let union_rel: RqRelation = .SetOp {
+        op: .Union,
+        distinct: false,
+        left: Box.new(move base_rel),
+        right: Box.new(move step_rel),
+        order_by: [],
+        limit: .None,
+        offset: .None,
+    }
+    r.ctes.push(RqCte {
+        name: rec_name.clone(),
+        recursive: true,
+        columns: base_cols.clone(),
+        relation: move union_rel,
+    })
+
+    // Return fresh state reading from the recursive CTE
+    let out_st: PipelineState = PipelineState.empty()
+    let out_parts: Vec<str> = []
+    out_parts.push(rec_name.clone())
+    out_st.select.from = .Some(.Table { parts: move out_parts, alias: .None })
+    out_st.tables.push(TableInfo { name: rec_name.clone(), alias: .None })
+    for cn in base_cols {
+        out_st.cols.push(ColInfo {
+            name: cn.clone(),
+            table: .Some(rec_name.clone()),
+            expr: .None,
+            is_agg: false,
+            is_win: false,
+        })
+    }
+    out_st.has_wildcard = base_cols.is_empty()
+    out_st
+}
+
+// ---------------------------------------------------------------------------
+// Single Pipeline Stage Dispatcher
+// ---------------------------------------------------------------------------
+
+priv fn Resolver.apply_stage(mut r: Resolver, move st: PipelineState, stage: Expr) -> PipelineState fails { PrqlError } {
+    // Bare identifier stage (e.g. zero-arg user transform `distinct` or relation name)
+    if stage.kind is .Ident(id) {
+        let j: str = r.resolve_imported_name(id.joined())
+        if r.lookup_func(j) is .Some(uf) {
+            return r.apply_user_transform(move st, j, move uf, [], [], stage.span)?
+        }
+        // Bare CTE / table name at the start of a pipeline
+        if st.select.from.is_none() && st.non_select.is_none() {
+            return r.resolve_from_arg(stage)?
+        }
+        fail r.err("E0201", "unknown transform `$j`", stage.span)
+    }
+
+    // Raw SQL at start of pipeline (`s"SELECT ..."`)
+    if stage.kind is .SString(_) {
+        if st.select.from.is_none() && st.non_select.is_none() {
+            return r.resolve_from_arg(stage)?
+        }
+    }
+
+    let (raw_name, args, named_args): (str, Vec<Expr>, Vec<NamedArg>) = match stage.kind {
+        .FuncCall { name, args, named_args } => {
+            let nm: str = match name.view().kind {
+                .Ident(id) => id.joined(),
+                _ => fail r.err("E0201", "pipeline transform name must be an identifier", name.view().span),
+            }
+            (move nm, args.clone(), named_args.clone())
+        },
+        _ => fail r.err("E0201", "expected relational transform in pipeline", stage.span),
+    }
+
+    let resolved_name: str = r.resolve_imported_name(raw_name)
+
+    // User-defined relational transform?
+    if r.lookup_func(resolved_name) is .Some(uf) {
+        return r.apply_user_transform(move st, resolved_name, move uf, args, named_args, stage.span)?
+    }
+
+    let tname: str = strip_std_prefix(resolved_name)
+
+    if tname == "from" {
+        if args.len() != 1u64 {
+            fail r.err("E0202", "`from` expects 1 source argument", stage.span)
+        }
+        return r.resolve_from_arg(args[0u64].clone())?
+    }
+
+    if tname == "from_text" {
+        if args.len() != 1u64 {
+            fail r.err("E0202", "`from_text` expects 1 string literal argument", stage.span)
+        }
+        let text: str = match args[0u64].kind {
+            .Literal(.String(s)) => s.clone(),
+            .Literal(.RawString(s)) => s.clone(),
+            _ => fail r.err("E0202", "`from_text` expects a string literal", args[0u64].span),
+        }
+        let fmt: str = "csv"
+        for na in named_args {
+            if na.name == "format" {
+                match na.value.kind {
+                    .Ident(id) => fmt = id.joined(),
+                    .Literal(.String(s)) => fmt = s.clone(),
+                    _ => fail r.err("E0202", "`from_text` `format:` must be `csv` or `json`", na.value.span),
+                }
+            }
+        }
+        let (col_names, rows): (Vec<str>, Vec<Vec<RqSelectItem>>) = if fmt == "json" {
+            parse_from_text_json(text, stage.span, r.src)?
+        } else if fmt == "csv" {
+            parse_from_text_csv(text, stage.span, r.src)?
+        } else {
+            fail r.err("E0202", "unsupported `from_text` format `$fmt` (expected `csv` or `json`)", stage.span)
+        }
+        let next: PipelineState = PipelineState.empty()
+        next.non_select = .Some(.Values { rows: move rows })
+        for cn in col_names {
+            next.cols.push(ColInfo {
+                name: cn.clone(),
+                table: .None,
+                expr: .None,
+                is_agg: false,
+                is_win: false,
+            })
+        }
+        return next
+    }
+
+    if tname == "read_csv" || tname == "read_parquet" || tname == "read_json" {
+        let wrapped: Expr = Expr.new(
+            .FuncCall {
+                name: Box.new(Expr.new(.Ident(Ident.single(tname)), stage.span)),
+                args: move args,
+                named_args: move named_args,
+            },
+            stage.span,
+        )
+        return r.resolve_from_arg(wrapped)?
+    }
+
+    if tname == "filter" {
+        if args.len() != 1u64 {
+            fail r.err("E0203", "`filter` expects 1 boolean condition argument", stage.span)
+        }
+        return r.apply_filter(move st, args[0u64].clone())?
+    }
+
+    if tname == "derive" {
+        if args.len() != 1u64 {
+            fail r.err("E0204", "`derive` expects 1 assignment or tuple argument", stage.span)
+        }
+        return r.apply_derive(move st, args[0u64].clone(), WindowCtx.none())?
+    }
+
+    if tname == "select" {
+        if args.len() != 1u64 {
+            fail r.err("E0205", "`select` expects 1 column or tuple argument", stage.span)
+        }
+        return r.apply_select(move st, args[0u64].clone(), WindowCtx.none(), stage.span)?
+    }
+
+    if tname == "aggregate" {
+        if args.len() != 1u64 {
+            fail r.err("E0206", "`aggregate` expects 1 tuple or expression argument", stage.span)
+        }
+        return r.apply_aggregate(move st, [], args[0u64].clone())?
+    }
+
+    if tname == "group" {
+        if args.len() != 2u64 {
+            fail r.err("E0207", "`group` expects 2 arguments: grouping keys and inner pipeline", stage.span)
+        }
+        return r.apply_group(move st, args[0u64].clone(), args[1u64].clone())?
+    }
+
+    if tname == "window" {
+        if args.len() != 1u64 {
+            fail r.err("E0208", "`window` expects 1 inner pipeline argument", stage.span)
+        }
+        return r.apply_window(move st, named_args, args[0u64].clone(), [], [], stage.span)?
+    }
+
+    if tname == "sort" {
+        if args.len() != 1u64 {
+            fail r.err("E0209", "`sort` expects 1 column or tuple argument", stage.span)
+        }
+        if st.non_select.is_some() || st.has_take {
+            st = r.split_to_cte(st)
+        }
+        let ectx: ExprCtx = ExprCtx.plain()
+        let sorts: Vec<RqSort> = r.resolve_sort_items(args[0u64].clone(), named_args, st, ectx)?
+        st.select.order_by = sorts.clone()
+        st.active_sort = move sorts
+        st.has_sort = true
+        return st
+    }
+
+    if tname == "take" {
+        if args.len() != 1u64 {
+            fail r.err("E0209", "`take` expects 1 integer or range argument", stage.span)
+        }
+        if st.non_select.is_some() {
+            st = r.split_to_cte(st)
+        }
+        let a0: Expr = args[0u64].clone()
+        match a0.kind {
+            .Literal(.Integer(n)) => {
+                if n < 0i64 {
+                    fail r.err("E0226", "`take` count cannot be negative", a0.span)
+                }
+                apply_take_bounds(mut st, .None, .Some(n))
+            },
+            .Range(rng) => {
+                let s_opt: Option<i64> = match rng.start {
+                    .Some(se) => {
+                        let sv: i64 = eval_const_i64(se.view(), r.src)?
+                        if sv < 1i64 {
+                            fail r.err("E0226", "`take` range start must be >= 1", se.view().span)
+                        }
+                        .Some(sv)
+                    },
+                    .None => .None,
+                }
+                let e_opt: Option<i64> = match rng.end {
+                    .Some(ee) => {
+                        let ev: i64 = eval_const_i64(ee.view(), r.src)?
+                        if ev < 0i64 {
+                            fail r.err("E0226", "`take` range end cannot be negative", ee.view().span)
+                        }
+                        .Some(ev)
+                    },
+                    .None => .None,
+                }
+                apply_take_bounds(mut st, s_opt, e_opt)
+            },
+            _ => fail r.err("E0226", "`take` expects an integer or range (`start..end`)", a0.span),
+        }
+        return st
+    }
+
+    if tname == "join" {
+        if args.len() != 2u64 {
+            fail r.err("E0227", "`join` expects 2 positional arguments: table and condition", stage.span)
+        }
+        return r.apply_join(move st, named_args, args[0u64].clone(), args[1u64].clone(), stage.span)?
+    }
+
+    if tname == "append" {
+        if args.len() != 1u64 {
+            fail r.err("E0228", "`append` expects 1 relation argument", stage.span)
+        }
+        return r.apply_set_op(st, .Union, false, args[0u64].clone())?
+    }
+
+    if tname == "remove" {
+        if args.len() != 1u64 {
+            fail r.err("E0228", "`remove` expects 1 relation argument", stage.span)
+        }
+        return r.apply_set_op(st, .Except, true, args[0u64].clone())?
+    }
+
+    if tname == "intersect" {
+        if args.len() != 1u64 {
+            fail r.err("E0228", "`intersect` expects 1 relation argument", stage.span)
+        }
+        return r.apply_set_op(st, .Intersect, true, args[0u64].clone())?
+    }
+
+    if tname == "loop" {
+        if args.len() != 1u64 {
+            fail r.err("E0229", "`loop` expects 1 step pipeline argument", stage.span)
+        }
+        return r.apply_loop(st, args[0u64].clone())?
+    }
+
+    fail r.err("E0201", "unknown relational transform `$raw_name`", stage.span)
+}
+
+priv fn Resolver.apply_user_transform(
+    mut r: Resolver,
+    move st: PipelineState,
+    fn_name: str,
+    move uf: UserFunc,
+    args: Vec<Expr>,
+    named_args: Vec<NamedArg>,
+    span: Span,
+) -> PipelineState fails { PrqlError } {
+    if r.call_depth >= MAX_RESOLVE_DEPTH {
+        fail r.err("E0299", "maximum function expansion depth exceeded in `$fn_name`", span)
+    }
+    let has_rel_param: bool = args.len() + 1u64 == uf.params.len()
+    let call_args: Vec<Expr> = args.clone()
+    if has_rel_param {
+        // Materialize current pipeline state into a CTE and bind it as the piped relation parameter
+        let cte_name: str = r.fresh_table_name()
+        let col_names: Vec<str> = st.output_col_names()
+        r.ctes.push(RqCte {
+            name: cte_name.clone(),
+            recursive: false,
+            columns: [],
+            relation: st.finalize(),
+        })
+        r.emitted_ctes.insert(cte_name.clone(), move col_names)
+        call_args.push(Expr.new(.Ident(Ident.single(cte_name)), span))
+    }
+    let expanded: Expr = r.expand_user_func(fn_name, uf, call_args, named_args, span)?
+    r.call_depth += 1u64
+    let stages: Vec<Expr> = flatten_pipeline(move expanded)
+    let cur: PipelineState = if has_rel_param { PipelineState.empty() } else { st }
+    for s in stages {
+        cur = r.apply_stage(move cur, s)?
+    }
+    r.call_depth -= 1u64
+    cur
+}
+
+priv fn Resolver.resolve_pipeline_expr(mut r: Resolver, expr: Expr) -> PipelineState fails { PrqlError } {
+    let stages: Vec<Expr> = flatten_pipeline(expr.clone())
+    if stages.is_empty() {
+        fail r.err("E0200", "empty query pipeline", Span.empty())
+    }
+    let st: PipelineState = PipelineState.empty()
+    for stage in stages {
+        st = r.apply_stage(move st, stage)?
+    }
+    st
+}
+
+// ---------------------------------------------------------------------------
+// Module Statement Registration & Top-Level Entry Point
+// ---------------------------------------------------------------------------
+
+priv fn Resolver.register_stmts(mut r: Resolver, stmts: Vec<Stmt>, prefix: str, dialect_override: Option<Dialect>) -> Option<Expr> fails { PrqlError } {
+    let main_expr: Option<Expr> = .None
+    for stmt in stmts {
+        match stmt.kind {
+            .QueryDef(qd) => {
+                if qd.target is .Some(tstr) {
+                    if tstr.starts_with("sql.") {
+                        let dname: view str = tstr[4u64..tstr.len()]
+                        match Dialect.from_str(dname.to_owned()) {
+                            .Some(d) => {
+                                r.target_dialect = .Some(d)
+                                if dialect_override.is_none() {
+                                    r.dialect = d
+                                }
+                            },
+                            .None => fail r.err("E0240", "unknown SQL target dialect `$tstr`", stmt.span),
+                        }
+                    } else {
+                        fail r.err("E0240", "unsupported compilation target `$tstr` (expected `sql.<dialect>`)", stmt.span)
+                    }
+                }
+            },
+            .ImportDef { name, alias } => {
+                let target: str = name.joined()
+                let key_name: str = match alias {
+                    .Some(a) => a.clone(),
+                    .None => name.name(),
+                }
+                r.imports.insert(move key_name, move target)
+            },
+            .ModuleDef { name, stmts: sub } => {
+                let next_prefix: str = if prefix.is_empty() { name.clone() } else { "$prefix.$name" }
+                let _ = r.register_stmts(sub, next_prefix, dialect_override)?
+            },
+            .TypeDef { .. } => {},
+            .VarDef { name, kind, value, .. } => {
+                let full_name: str = if prefix.is_empty() { name.clone() } else { "$prefix.$name" }
+                match kind {
+                    .Main => {
+                        if value is .Some(v) {
+                            main_expr = .Some(v.view().to_owned())
+                        }
+                    },
+                    .Into => {
+                        if value is .Some(v) {
+                            r.relations.insert(move full_name, v.view().to_owned())
+                        }
+                    },
+                    .Let => {
+                        if value is .Some(v) {
+                            let val: Expr = v.view().to_owned()
+                            match val.kind {
+                                .Func { params, named_params, body, .. } => {
+                                    r.funcs.insert(
+                                        move full_name,
+                                        UserFunc {
+                                            params: params.clone(),
+                                            named_params: named_params.clone(),
+                                            body: body.view().to_owned(),
+                                        },
+                                    )
+                                },
+                                _ => {
+                                    if expr_looks_like_relation(val, r.relations, r.funcs) {
+                                        r.relations.insert(move full_name, move val)
+                                    } else {
+                                        r.scalars.insert(move full_name, move val)
+                                    }
+                                },
+                            }
+                        }
+                    },
+                }
+            },
+        }
+    }
+    main_expr
+}
+
+/// Resolve a parsed PRQL PL `Module` into a Relational Query IR (`RqQuery`).
+pub fn resolve(module: Module, dialect_override: Option<Dialect>) -> RqQuery fails { PrqlError } {
+    resolve_with_source(module, "", dialect_override)?
+}
+
+/// Resolve a parsed PRQL PL `Module` with original source text for line/column diagnostics.
+pub fn resolve_with_source(module: Module, src: str, dialect_override: Option<Dialect>) -> RqQuery fails { PrqlError } {
+    let r: Resolver = Resolver.new(src, dialect_override)
+    let main_opt: Option<Expr> = r.register_stmts(module.stmts, "", dialect_override)?
+    let main_expr: Expr = match main_opt {
+        .Some(e) => e,
+        .None => fail r.err("E0200", "PRQL module does not contain a main query pipeline", Span.empty()),
+    }
+    let st: PipelineState = r.resolve_pipeline_expr(main_expr)?
+    let main_rel: RqRelation = st.finalize()
+    RqQuery {
+        ctes: move r.ctes,
+        main: move main_rel,
+        target_dialect: r.target_dialect,
+    }
+}

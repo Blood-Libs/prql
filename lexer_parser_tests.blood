@@ -1,0 +1,180 @@
+/// Unit tests for the PRQL 0.13+ byte-slice lexer, PL parser, PL formatter, and error diagnostics.
+namespace prql
+
+test "lex comments, doc comments, strings, escapes, and raw strings" {
+    let src: str = "# regular comment\n#! doc comment\n\"hello\\nworld\" 'hello \\'world\\'' \"\" '' \"\"\"multi\nline\"\"\" r\"a\\nb\" r'c\"d' \"\\x41\\u{2603}\"\n"
+    let toks: Vec<Token> = lex(src)?
+    assert toks[0u64].kind == .Comment(" regular comment")
+    assert toks[1u64].kind == .NewLine
+    assert toks[2u64].kind == .DocComment(" doc comment")
+    assert toks[3u64].kind == .NewLine
+    assert toks[4u64].kind == .Literal(.String("hello\nworld"))
+    assert toks[5u64].kind == .Literal(.String("hello 'world'"))
+    assert toks[6u64].kind == .Literal(.String(""))
+    assert toks[7u64].kind == .Literal(.String(""))
+    assert toks[8u64].kind == .Literal(.String("multi\nline"))
+    assert toks[9u64].kind == .Literal(.RawString("a\\nb"))
+    assert toks[10u64].kind == .Literal(.RawString("c\"d"))
+    assert toks[11u64].kind == .Literal(.String("A\u{2603}"))
+}
+
+test "lex numbers, radices, underscores, floats, dates, timestamps, and intervals" {
+    let src: str = "1_000 0xFF 0b1010_0101 0o755 3.14_15 1.5e-3 @2024-01-15 @10:30:00 @2024-01-15T10:30:00Z @2024-01-15T10:30:00-08:00 5days 2hours 1years 500milliseconds"
+    let toks: Vec<Token> = lex(src)?
+    assert toks[0u64].kind == .Literal(.Integer(1000i64))
+    assert toks[1u64].kind == .Literal(.Integer(255i64))
+    assert toks[2u64].kind == .Literal(.Integer(165i64))
+    assert toks[3u64].kind == .Literal(.Integer(493i64))
+    assert toks[4u64].kind == .Literal(.Float("3.1415"))
+    assert toks[5u64].kind == .Literal(.Float("1.5e-3"))
+    assert toks[6u64].kind == .Literal(.Date("2024-01-15"))
+    assert toks[7u64].kind == .Literal(.Time("10:30:00"))
+    assert toks[8u64].kind == .Literal(.Timestamp("2024-01-15T10:30:00Z"))
+    assert toks[9u64].kind == .Literal(.Timestamp("2024-01-15T10:30:00-0800"))
+    assert toks[10u64].kind == .Literal(.ValueAndUnit(ValueAndUnit { n: 5i64, unit: "days" }))
+    assert toks[11u64].kind == .Literal(.ValueAndUnit(ValueAndUnit { n: 2i64, unit: "hours" }))
+    assert toks[12u64].kind == .Literal(.ValueAndUnit(ValueAndUnit { n: 1i64, unit: "years" }))
+    assert toks[13u64].kind == .Literal(.ValueAndUnit(ValueAndUnit { n: 500i64, unit: "milliseconds" }))
+}
+
+test "lex all PRQL operators, backtick idents, f/s strings, params, line wraps, and ranges" {
+    let src: str = "| -> => == != <= >= ?? && || ~= .. // ** + - * / % = ! `my col` $1 f\"hi {x}\" s\"RAW({y})\" 1..10 ..0 5..\n\\ continued"
+    let toks: Vec<Token> = lex(src)?
+    assert toks[0u64].kind == .Pipe
+    assert toks[1u64].kind == .ArrowThin
+    assert toks[2u64].kind == .ArrowFat
+    assert toks[3u64].kind == .Eq
+    assert toks[4u64].kind == .Ne
+    assert toks[5u64].kind == .Lte
+    assert toks[6u64].kind == .Gte
+    assert toks[7u64].kind == .Coalesce
+    assert toks[8u64].kind == .And
+    assert toks[9u64].kind == .Or
+    assert toks[10u64].kind == .RegexSearch
+    assert toks[11u64].kind == .Range { bind_left: false, bind_right: false }
+    assert toks[12u64].kind == .DivInt
+    assert toks[13u64].kind == .Pow
+    assert toks[21u64].kind == .Ident("my col")
+    assert toks[22u64].kind == .Param("1")
+    assert toks[23u64].kind == .FString("hi {x}")
+    assert toks[24u64].kind == .SString("RAW({y})")
+    assert toks[25u64].kind == .Literal(.Integer(1i64))
+    assert toks[26u64].kind == .Range { bind_left: true, bind_right: true }
+    assert toks[27u64].kind == .Literal(.Integer(10i64))
+    assert toks[28u64].kind == .Range { bind_left: false, bind_right: true }
+    assert toks[29u64].kind == .Literal(.Integer(0i64))
+    assert toks[30u64].kind == .Literal(.Integer(5i64))
+    assert toks[31u64].kind == .Range { bind_left: true, bind_right: false }
+    // Line wrap suppressed the NewLine before `continued`!
+    assert toks[32u64].kind == .Ident("continued")
+}
+
+test "parse query header, let CTEs, user functions, pipelines, tuples, case, and format_pl roundtrip" {
+    let prql_src: str = "prql target:sql.postgres version:\"0.13\"\nlet add_tax = rate col -> col * (1 + rate)\nlet active_orders = (\n  from orders\n  filter status == \"paid\" && amount >= 100\n)\nfrom active_orders\nderive {\n  gross = add_tax 0.1 amount,\n  tier = case [amount > 500 => \"gold\", true => \"std\"],\n}\nsort {-gross, +id}\ntake 1..10\n"
+    let m: Module = parse(prql_src)?
+    assert m.stmts.len() == 4u64
+    let formatted: str = format_pl(m)
+    let reparsed: Module = parse(formatted)?
+    assert format_pl(reparsed) == formatted
+}
+
+test "operator precedence and associativity in parser" {
+    // 2 ** 3 ** 2 is right-associative: 2 ** (3 ** 2)
+    // a || b && c == d + e * f
+    let m: Module = parse("from t | derive { p = 2 ** 3 ** 2, b = a || c && d == e + f * g }")?
+    let sql: str = compile(format_pl(m))?
+    assert sql.contains("POW(2, POW(3, 2)) AS p")
+    assert sql.contains("a OR c AND d = e + f * g AS b")
+}
+
+test "rich PrqlError spans, lines, columns, codes, and depth limits" {
+    // Unterminated string on line 2
+    let r1: Result<Module, PrqlError> = try parse("from tracks\nfilter name == \"unterminated")
+    match r1 {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.phase == .Lex
+            assert err.code == "E0001"
+            assert err.line == 2u64
+            assert err.col == 16u64
+            assert err.display().contains("error[E0001] at 2:16:")
+        },
+    }
+
+    // Invalid query header target (must be identifier, not string)
+    let r2: Result<Module, PrqlError> = try parse("prql target:\"sql.postgres\"\nfrom t")
+    match r2 {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.phase == .Parse
+            assert err.code == "E0121"
+            assert err.line == 1u64
+        },
+    }
+
+    // Unknown dialect in header
+    let r3: Result<str, PrqlError> = try compile("prql target:sql.nonexistent\nfrom t")
+    match r3 {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.phase == .Resolve
+            assert err.code == "E0240"
+        },
+    }
+
+    // Deeply nested parentheses trigger MAX_PARSE_DEPTH cleanly without stack overflow
+    let deep: std.text.Builder = std.text.Builder.with_capacity(400u64)
+    deep.push_str("from t | filter ")
+    for _ in 0u64..150u64 {
+        deep.push_byte('(')
+    }
+    deep.push_str("x == 1")
+    for _ in 0u64..150u64 {
+        deep.push_byte(')')
+    }
+    let r4: Result<Module, PrqlError> = try parse(deep.finish())
+    match r4 {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.phase == .Parse
+            assert err.code == "E0199"
+        },
+    }
+
+    // Cyclic user-defined function triggers MAX_RESOLVE_DEPTH cleanly
+    let r5: Result<str, PrqlError> = try compile("let boom = x -> boom x\nfrom t | filter (boom a)")
+    match r5 {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.phase == .Resolve
+            assert err.code == "E0299"
+        },
+    }
+
+    // Cyclic CTE reference fails cleanly
+    let r6: Result<str, PrqlError> = try compile("let a = (from b)\nlet b = (from a)\nfrom a")
+    match r6 {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.phase == .Resolve
+            assert err.phase.label() == "resolve"
+            assert err.code == "E0298"
+        },
+    }
+
+    // Exercise PrqlError helpers (`with_hint`, `with_source`, `ErrorPhase.label`) and direct `resolve` API
+    assert ErrorPhase.Lex.label() == "lex"
+    assert ErrorPhase.Parse.label() == "parse"
+    assert ErrorPhase.Codegen.label() == "codegen"
+    let base_err: PrqlError = PrqlError.simple(.Codegen, "E0399", "sample", Span.new(6u64, 10u64))
+        .with_source("line1\nline2")
+        .with_hint("check syntax")
+    assert base_err.line == 2u64
+    assert base_err.col == 1u64
+    assert base_err.display() == "error[E0399] at 2:1: sample (hint: check syntax)"
+
+    let parsed_mod: Module = parse("from t | select {a, b}")?
+    let rq: RqQuery = resolve(parsed_mod, .Some(.Postgres))?
+    let out_sql: str = generate_sql(rq, Options.default().with_dialect(.Postgres).with_format(false))?
+    assert out_sql == "SELECT a, b FROM t"
+}

@@ -1,0 +1,20 @@
+/// Public ergonomic API for the pure-Blood PRQL 0.13+ to multi-dialect SQL compiler.
+namespace prql
+
+/// Package version reported in compiler signature comments and `prql.version`.
+pub const PRQL_VERSION: str = "0.1.0"
+
+/// Compile a PRQL 0.13+ query string to formatted SQL using default options
+/// (respecting any `prql target:sql.<dialect>` header, defaulting to `Dialect.Generic`).
+pub fn compile(prql_src: str) -> str fails { PrqlError } {
+    compile_with(prql_src, Options.default())?
+}
+
+/// Compile a PRQL 0.13+ query string to SQL with explicit `Options`
+/// (`target`, `format`, `signature_comment`).
+pub fn compile_with(prql_src: str, opts: Options) -> str fails { PrqlError } {
+    let ast: Module = parse(prql_src)?
+    let Target.Sql(dialect_override) = opts.target
+    let rq: RqQuery = resolve_with_source(ast, prql_src, dialect_override)?
+    generate_sql(rq, opts)?
+}

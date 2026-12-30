@@ -1,0 +1,264 @@
+/// Integration test suite porting real queries from upstream `PRQL/prql`
+/// (`prqlc/prqlc/tests/integration/queries/`) plus full transform & CTE-inference coverage.
+namespace prql
+
+priv fn compile_compact(src: str) -> str fails { PrqlError } {
+    compile_with(src, Options.default().with_format(false))?
+}
+
+test "upstream: aggregation.prql" {
+    let q: str = "from tracks\nfilter genre_id == 100\nderive empty_name = name == ''\naggregate {sum track_id, concat_array name, all empty_name, any empty_name}\n"
+    let sql: str = compile_compact(q)?
+    assert sql == "SELECT COALESCE(SUM(track_id), 0), COALESCE(STRING_AGG(name, ''), ''), COALESCE(BOOL_AND(name = ''), true), COALESCE(BOOL_OR(name = ''), false) FROM tracks WHERE genre_id = 100"
+}
+
+test "upstream: pipelines.prql (regex, in range, sort, take range, select)" {
+    let q: str = "from tracks\nfilter (name ~= \"Love\")\nfilter ((milliseconds / 1000 / 60) | in 3..4)\nsort track_id\ntake 1..15\nselect {name, composer}\n"
+    let sql: str = compile_compact(q)?
+    assert sql.contains("SELECT name, composer FROM tracks")
+    assert sql.contains("REGEXP(name, 'Love')")
+    assert sql.contains("milliseconds / 1000 / 60 BETWEEN 3 AND 4")
+    assert sql.contains("ORDER BY track_id")
+    assert sql.contains("LIMIT 15")
+}
+
+test "upstream: switch.prql (case expression with IS NOT NULL and f-string)" {
+    let q: str = "from tracks\nsort milliseconds\nselect display = case [\n  composer != null => composer,\n  genre_id < 17 => 'no composer',\n  true => f'unknown composer'\n]\ntake 10\n"
+    let sql: str = compile_compact(q)?
+    assert sql.contains("CASE WHEN composer IS NOT NULL THEN composer WHEN genre_id < 17 THEN 'no composer' ELSE 'unknown composer' END AS display")
+    assert sql.contains("FROM tracks")
+    assert sql.contains("ORDER BY milliseconds")
+    assert sql.contains("LIMIT 10")
+}
+
+test "upstream: cast.prql (sort desc and CAST)" {
+    let q: str = "from tracks\nsort {-bytes}\nselect {\n  name,\n  bin = ((album_id | as REAL) * 99)\n}\ntake 20\n"
+    let sql: str = compile_compact(q)?
+    assert sql == "SELECT name, CAST(album_id AS REAL) * 99 AS bin FROM tracks ORDER BY bytes DESC LIMIT 20"
+}
+
+test "upstream: take.prql and take_unbounded.prql" {
+    let q1: str = "from tracks\nsort {+track_id}\ntake 3..5\n"
+    assert compile_compact(q1)? == "SELECT * FROM tracks ORDER BY track_id LIMIT 3 OFFSET 2"
+
+    let q2: str = "from tracks\nsort {+track_id}\ntake 3500..\nselect {track_id, name}\n"
+    assert compile_compact(q2)? == "SELECT track_id, name FROM tracks ORDER BY track_id OFFSET 3499"
+}
+
+test "upstream: constants_only.prql (take followed by filter forces CTE splits)" {
+    let q: str = "from genres\ntake 10\nfilter true\ntake 20\nfilter true\nselect d = 10\n"
+    let sql: str = compile_compact(q)?
+    assert sql.contains("WITH table_0 AS (")
+    assert sql.contains("LIMIT 10")
+    assert sql.contains("table_1 AS (")
+    assert sql.contains("LIMIT 20")
+    assert sql.contains("SELECT 10 AS d FROM table_1 WHERE true")
+}
+
+test "upstream: loop_01.prql (recursive CTE WITH RECURSIVE)" {
+    let q: str = "from [{n = 1}]\nselect n = n - 2\nloop (filter n < 4 | select n = n + 1)\nselect n = n * 2\nsort n\n"
+    let sql: str = compile_compact(q)?
+    assert sql.starts_with("WITH RECURSIVE ")
+    assert sql.contains("SELECT 1 AS n")
+    assert sql.contains("n - 2")
+    assert sql.contains("UNION ALL")
+    assert sql.contains("n + 1")
+    assert sql.contains("WHERE n < 4")
+    assert sql.contains("SELECT n * 2 AS n FROM")
+    assert sql.contains("ORDER BY n")
+}
+
+test "upstream: window.prql (partitioned window + row_number top-N CTE + outer filter)" {
+    let q: str = "from tracks\ngroup genre_id (\n  sort milliseconds\n  derive {\n    num = row_number this,\n    total = count this,\n    last_val = last track_id,\n  }\n  take 10\n)\nsort {genre_id, milliseconds}\nselect {track_id, genre_id, num, total, last_val}\nfilter genre_id >= 22\n"
+    let sql: str = compile_compact(q)?
+    assert sql.contains("ROW_NUMBER() OVER (PARTITION BY genre_id ORDER BY milliseconds) AS num")
+    assert sql.contains("COUNT(*) OVER (PARTITION BY genre_id ORDER BY milliseconds ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS total")
+    assert sql.contains("LAST_VALUE(track_id) OVER (PARTITION BY genre_id ORDER BY milliseconds ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS last_val")
+    assert sql.contains("<= 10")
+    assert sql.contains("genre_id >= 22")
+    assert sql.contains("ORDER BY genre_id, milliseconds")
+}
+
+test "upstream: invoice_totals.prql (join + group aggregate + expanding window + lag)" {
+    let q: str = "from i=invoices\njoin ii=invoice_items (==invoice_id)\nderive {\n  city = i.billing_city,\n  street = i.billing_address,\n}\ngroup {city, street} (\n  derive total = ii.unit_price * ii.quantity\n  aggregate {\n    num_orders = count_distinct i.invoice_id,\n    num_tracks = sum ii.quantity,\n    total_price = sum total,\n  }\n)\ngroup {city} (\n  sort street\n  window expanding:true (\n    derive {running_total_num_tracks = sum num_tracks}\n  )\n)\nsort {city, street}\nderive {num_tracks_last_week = lag 7 num_tracks}\nselect {\n  city,\n  street,\n  num_orders,\n  num_tracks,\n  running_total_num_tracks,\n  num_tracks_last_week\n}\ntake 20\n"
+    let sql: str = compile_compact(q)?
+    assert sql.contains("INNER JOIN invoice_items AS ii ON i.invoice_id = ii.invoice_id")
+    assert sql.contains("COUNT(DISTINCT i.invoice_id) AS num_orders")
+    assert sql.contains("COALESCE(SUM(ii.quantity), 0) AS num_tracks")
+    assert sql.contains("COALESCE(SUM(ii.unit_price * ii.quantity), 0) AS total_price")
+    assert sql.contains("GROUP BY i.billing_city, i.billing_address")
+    assert sql.contains("SUM(num_tracks) OVER (PARTITION BY city ORDER BY street ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_total_num_tracks")
+    assert sql.contains("LAG(num_tracks, 7) OVER (ORDER BY city, street) AS num_tracks_last_week")
+    assert sql.contains("LIMIT 20")
+}
+
+test "upstream: math_module.prql" {
+    let q: str = "from invoices\ntake 5\nselect {\n  total_original = (total | math.round 2),\n  total_x = (math.pi - total | math.round 2 | math.abs),\n  total_floor = (math.floor total),\n  total_ceil = (math.ceil total),\n  total_log10 = (math.log10 total | math.round 3),\n  total_log2 = (math.log 2 total | math.round 3),\n  total_sqrt = (math.sqrt total | math.round 3),\n  total_ln = (math.ln total | math.exp | math.round 2),\n  total_cos = (math.cos total | math.acos | math.round 2),\n  total_sin = (math.sin total | math.asin | math.round 2),\n  total_tan = (math.tan total | math.atan | math.round 2),\n  total_deg = (total | math.degrees | math.radians | math.round 2),\n  total_square = (total | math.pow 2 | math.round 2),\n  total_square_op = ((total ** 2) | math.round 2),\n}\n"
+    let sql: str = compile_compact(q)?
+    assert sql.contains("ROUND(total, 2) AS total_original")
+    assert sql.contains("ABS(ROUND(PI() - total, 2)) AS total_x")
+    assert sql.contains("FLOOR(total) AS total_floor")
+    assert sql.contains("CEIL(total) AS total_ceil")
+    assert sql.contains("ROUND(LOG10(total) / LOG10(2), 3) AS total_log2")
+    assert sql.contains("ROUND(SQRT(total), 3) AS total_sqrt")
+    assert sql.contains("ROUND(EXP(LN(total)), 2) AS total_ln")
+    assert sql.contains("ROUND(ACOS(COS(total)), 2) AS total_cos")
+    assert sql.contains("ROUND(ASIN(SIN(total)), 2) AS total_sin")
+    assert sql.contains("ROUND(ATAN(TAN(total)), 2) AS total_tan")
+    assert sql.contains("ROUND(RADIANS(DEGREES(total)), 2) AS total_deg")
+    assert sql.contains("ROUND(POW(total, 2), 2) AS total_square")
+    assert sql.contains("ROUND(POW(total, 2), 2) AS total_square_op")
+    assert sql.contains("LIMIT 5")
+}
+
+test "upstream: text_module.prql (f-string, text funcs, keyword quoting)" {
+    let q: str = "from albums\nselect {\n  title,\n  title_and_spaces = f\"  {title}  \",\n  low = (title | text.lower),\n  up = (title | text.upper),\n  ltrimmed = (title | text.ltrim),\n  rtrimmed = (title | text.rtrim),\n  trimmed = (title | text.trim),\n  len = (title | text.length),\n  subs = (title | text.extract 2 5),\n  replace = (title | text.replace \"al\" \"PIKA\"),\n}\nsort {title}\nfilter (title | text.starts_with \"Black\") || (title | text.contains \"Sabbath\") || (title | text.ends_with \"os\")\n"
+    let sql: str = compile_compact(q)?
+    assert sql.contains("CONCAT('  ', title, '  ') AS title_and_spaces")
+    assert sql.contains("LOWER(title) AS low")
+    assert sql.contains("UPPER(title) AS up")
+    assert sql.contains("LTRIM(title) AS ltrimmed")
+    assert sql.contains("RTRIM(title) AS rtrimmed")
+    assert sql.contains("TRIM(title) AS trimmed")
+    assert sql.contains("CHAR_LENGTH(title) AS len")
+    assert sql.contains("SUBSTRING(title, 2, 5) AS subs")
+    assert sql.contains("REPLACE(title, 'al', 'PIKA') AS \"replace\"")
+    assert sql.contains("title LIKE CONCAT('Black', '%')")
+    assert sql.contains("title LIKE CONCAT('%', 'Sabbath', '%')")
+    assert sql.contains("title LIKE CONCAT('%', 'os')")
+}
+
+test "upstream: distinct.prql and distinct_on.prql" {
+    let q1: str = "from tracks\nselect {album_id, genre_id}\ngroup tracks.* (take 1)\nsort tracks.*\n"
+    let sql1: str = compile_compact(q1)?
+    assert sql1.contains("SELECT DISTINCT album_id, genre_id FROM tracks")
+    assert sql1.contains("ORDER BY album_id, genre_id")
+
+    let q2: str = "from tracks\nselect {genre_id, media_type_id, album_id}\ngroup {genre_id, media_type_id} (sort {-album_id} | take 1)\nsort {-genre_id, media_type_id}\n"
+    let pg: str = compile_with(q2, Options.default().with_dialect(.Postgres).with_format(false))?
+    assert pg.contains("SELECT DISTINCT ON (genre_id, media_type_id)")
+    let gen: str = compile_compact(q2)?
+    assert gen.contains("ROW_NUMBER() OVER (PARTITION BY genre_id, media_type_id ORDER BY album_id DESC)")
+}
+
+test "upstream: sort.prql (left outer join with explicit aliases)" {
+    let q: str = "from e=employees\nfilter first_name != \"Mitchell\"\nsort {first_name, last_name}\njoin manager=employees side:left (e.reports_to == manager.employee_id)\nselect {e.first_name, e.last_name, manager.first_name}\n"
+    let sql: str = compile_compact(q)?
+    assert sql.contains("LEFT OUTER JOIN employees AS manager ON")
+    assert sql.contains("first_name <> 'Mitchell'")
+}
+
+test "upstream: append_select_simple.prql, set_ops_remove.prql, and intersect" {
+    let q1: str = "from invoices\nselect { invoice_id, billing_country }\nappend (\n  from invoices\n  select { invoice_id = `invoice_id` + 100, billing_country }\n)\nfilter (billing_country | text.starts_with(\"I\"))\n"
+    let sql1: str = compile_compact(q1)?
+    assert sql1.contains("UNION ALL")
+    assert sql1.contains("billing_country LIKE CONCAT('I', '%')")
+
+    let q2: str = "let distinct = rel -> (from t = _param.rel | group {t.*} (take 1))\nfrom_text format:json '{ \"columns\": [\"a\"], \"data\": [[1], [2], [2], [3]] }'\ndistinct\nremove (from_text format:json '{ \"columns\": [\"a\"], \"data\": [[1], [2]] }')\nsort a\n"
+    let sql2: str = compile_compact(q2)?
+    assert sql2.contains("SELECT DISTINCT")
+    assert sql2.contains("EXCEPT DISTINCT")
+    assert sql2.contains("ORDER BY a")
+
+    let q3: str = "from a | select id | intersect (from b | select id)"
+    let sql3: str = compile_compact(q3)?
+    assert sql3 == "SELECT id FROM a INTERSECT DISTINCT SELECT id FROM b"
+}
+
+test "HAVING vs CTE inference after aggregate and window" {
+    // Filter right after group+aggregate => HAVING with aggregate substitution
+    let q_having: str = "from sales\ngroup region (aggregate {total = sum amount, cnt = count this, avg_a = average amount, min_a = min amount, max_a = max amount, sd = stddev amount})\nfilter total > 1000 && cnt >= 5\nsort {-total}\n"
+    let sql_h: str = compile_compact(q_having)?
+    assert sql_h.contains("GROUP BY region")
+    assert sql_h.contains("HAVING COALESCE(SUM(amount), 0) > 1000 AND COUNT(*) >= 5")
+    assert sql_h.contains("AVG(amount) AS avg_a")
+    assert sql_h.contains("MIN(amount) AS min_a")
+    assert sql_h.contains("MAX(amount) AS max_a")
+    assert sql_h.contains("STDDEV(amount) AS sd")
+
+    // Filter after window => automatic CTE + outer WHERE (SQL forbids window in WHERE)
+    let q_win: str = "from orders\nsort created_at\nwindow rolling:7 (\n  derive {avg7 = average amount, rk = rank this, drk = rank_dense this, rn = row_number this, prev = lag 1 amount, next = lead 1 amount}\n)\nfilter avg7 > 50\n"
+    let sql_w: str = compile_compact(q_win)?
+    assert sql_w.starts_with("WITH table_0 AS (")
+    assert sql_w.contains("AVG(amount) OVER (ORDER BY created_at ROWS BETWEEN 6 PRECEDING AND CURRENT ROW) AS avg7")
+    assert sql_w.contains("RANK() OVER (ORDER BY created_at) AS rk")
+    assert sql_w.contains("DENSE_RANK() OVER (ORDER BY created_at) AS drk")
+    assert sql_w.contains("ROW_NUMBER() OVER (ORDER BY created_at) AS rn")
+    assert sql_w.contains("LAG(amount, 1) OVER (ORDER BY created_at) AS prev")
+    assert sql_w.contains("LEAD(amount, 1) OVER (ORDER BY created_at) AS next")
+    assert sql_w.contains("FROM table_0 WHERE avg7 > 50")
+}
+
+test "let CTEs, into CTEs, user functions with defaults, coalesce, s-strings, and column exclusion" {
+    let q: str = "let tax_rate = 0.08\nlet with_tax = rate:0.1 col -> col * (1 + rate)\nlet top_items = (\n  from items\n  filter price > 10\n)\nfrom top_items\nderive {\n  default_taxed = with_tax price,\n  custom_taxed = with_tax rate:tax_rate price,\n  label = name ?? 'unknown',\n  raw = s\"COALESCE({code}, 'N/A')\",\n}\nfilter (status | in ['active', 'pending'])\nselect {id, label, default_taxed, custom_taxed, raw}\nselect {!raw}\n"
+    let sql: str = compile_compact(q)?
+    assert sql.contains("WITH top_items AS (SELECT * FROM items WHERE price > 10)")
+    assert sql.contains("price * (1 + 0.1) AS default_taxed")
+    assert sql.contains("price * (1 + 0.08) AS custom_taxed")
+    assert sql.contains("COALESCE(name, 'unknown') AS label")
+    assert sql.contains("status IN ('active', 'pending')")
+    // `select {!raw}` excluded `raw` from known columns!
+    assert !sql.contains("AS raw")
+    assert sql.contains("SELECT id,")
+
+    // `into` CTE syntax + join sides (right, full) + `this`/`that`
+    let q2: str = "from a | filter x > 0 | into base\nfrom base\njoin side:full b (this.id == that.a_id && that.active == true)\nselect {base.id, b.val}\n"
+    let sql2: str = compile_compact(q2)?
+    assert sql2.contains("WITH base AS (SELECT * FROM a WHERE x > 0)")
+    assert sql2.contains("FULL OUTER JOIN b ON base.id = b.a_id AND b.active = true")
+
+    // Empty `in []` optimizes to `false` (never invalid `IN ()`), and `s"-{x}"` guards `--`
+    let q3: str = "from t | filter (id | in []) | derive neg = s\"-{x}\" | derive lit_neg = s\"-{-1}\""
+    let sql3: str = compile_compact(q3)?
+    assert sql3.contains("WHERE false")
+    assert sql3.contains("-(-1) AS lit_neg")
+}
+
+test "upstream: arithmetic.prql (inline relation literal, /, //, %, math.round)" {
+    let q: str = "from [\n  { id = 1, x_int = 13, k_int = 5 },\n  { id = 2, x_int = -13, k_int = 5 },\n]\nselect {\n  id,\n  q_f = x_int / k_int,\n  q_i = x_int // k_int,\n  r_i = x_int % k_int,\n  chk = (q_i * k_int + r_i | math.round 0),\n}\nsort id\n"
+    let sql: str = compile_compact(q)?
+    assert sql.contains("SELECT 1 AS id, 13 AS x_int, 5 AS k_int UNION ALL SELECT 2 AS id, -13 AS x_int, 5 AS k_int")
+    assert sql.contains("x_int / k_int AS q_f")
+    assert sql.contains("FLOOR(ABS(x_int / k_int)) * SIGN(x_int) * SIGN(k_int) AS q_i")
+    assert sql.contains("x_int % k_int AS r_i")
+    assert sql.contains("ORDER BY id")
+}
+
+test "upstream: group_all.prql and group_sort.prql" {
+    let q1: str = "from a=albums\ntake 10\njoin tracks (==album_id)\ngroup {a.album_id, a.title} (aggregate price = (sum tracks.unit_price | math.round 2))\nsort album_id\n"
+    let sql1: str = compile_compact(q1)?
+    assert sql1.contains("WITH table_0 AS (SELECT * FROM albums AS a LIMIT 10)")
+    assert sql1.contains("FROM table_0 AS a INNER JOIN tracks ON a.album_id = tracks.album_id")
+    assert sql1.contains("ROUND(COALESCE(SUM(tracks.unit_price), 0), 2) AS price")
+    assert sql1.contains("GROUP BY a.album_id, a.title")
+
+    let q2: str = "from tracks\nderive d = album_id + 1\ngroup d (aggregate { n1 = (track_id | sum) })\nsort d\ntake 10\nselect { d1 = d, n1 }\n"
+    let sql2: str = compile_compact(q2)?
+    assert sql2.contains("GROUP BY album_id + 1")
+    assert sql2.contains("COALESCE(SUM(track_id), 0) AS n1")
+    assert sql2.contains("LIMIT 10")
+}
+
+test "window frames: rows:..0, rows:-2..2, range:-7..0, and module/import + from_text csv + raw SQL" {
+    let q_win: str = "from metrics\nsort ts\nwindow rows:..0 (derive { cum = sum val })\nwindow rows:-2..2 (derive { centered = average val })\nwindow range:-7..0 (derive { week_sum = sum val })\n"
+    let sql_w: str = compile_compact(q_win)?
+    assert sql_w.contains("SUM(val) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cum")
+    assert sql_w.contains("AVG(val) OVER (ORDER BY ts ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING) AS centered")
+    assert sql_w.contains("SUM(val) OVER (ORDER BY ts RANGE BETWEEN 7 PRECEDING AND CURRENT ROW) AS week_sum")
+
+    // Module + import + user-defined transform + scalar params `$1`
+    let q_mod: str = "module helpers {\n  let recent = limit_n -> (filter active == true | sort {-id} | take limit_n)\n}\nimport h = helpers\nfrom users\nfilter tenant_id == $1\nh.recent 25\n"
+    let sql_m: str = compile_compact(q_mod)?
+    assert sql_m == "SELECT * FROM users WHERE tenant_id = $1 AND active = true ORDER BY id DESC LIMIT 25"
+
+    // `from_text format:csv` + `from s"..."`
+    let q_csv: str = "from_text format:csv \"a,b\\n1,hello\\n2,world\" | filter a == '1'"
+    let sql_c: str = compile_compact(q_csv)?
+    assert sql_c.contains("SELECT '1' AS a, 'hello' AS b UNION ALL SELECT '2' AS a, 'world' AS b")
+    assert sql_c.contains("WHERE a = '1'")
+
+    let q_raw: str = "from s\"SELECT id, total FROM raw_tbl\" | filter total > 0 | select {id, total}"
+    let sql_r: str = compile_compact(q_raw)?
+    assert sql_r.contains("WITH table_0 AS (SELECT id, total FROM raw_tbl)")
+    assert sql_r.contains("SELECT id, total FROM table_0 WHERE total > 0")
+}

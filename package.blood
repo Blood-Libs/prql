@@ -1,0 +1,8 @@
+/// `prql`: Pipelined Relational Query Language (PRQL 0.13+) compiler to multi-dialect SQL.
+/// Pure Blood: `caps: []`, zero `unsafe`, zero external dependencies, LLVM native & WASM32 ready.
+Package {
+    name: "prql"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

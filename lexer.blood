@@ -1,0 +1,1003 @@
+/// Zero-copy byte-slice lexer for PRQL 0.13+.
+/// Scans `[u8]` directly with full UTF-8 support, multi-quote strings, f/s/r strings,
+/// dates/times/timestamps, duration intervals, backtick identifiers, line wraps, and ranges.
+namespace prql
+
+/// Lexical token kind produced by `lex`.
+@derive(Eq, Show)
+pub enum TokenKind {
+    NewLine,
+    Ident(str),
+    Keyword(str),
+    Literal(Literal),
+    Param(str),
+    Range { bind_left: bool, bind_right: bool },
+    SString(str),
+    FString(str),
+    Pipe,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Comma,
+    Dot,
+    Colon,
+    Assign,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Lt,
+    Gt,
+    Bang,
+    ArrowThin,
+    ArrowFat,
+    Eq,
+    Ne,
+    Gte,
+    Lte,
+    RegexSearch,
+    And,
+    Or,
+    Coalesce,
+    DivInt,
+    Pow,
+    Annotate,
+    Comment(str),
+    DocComment(str),
+    Eof,
+}
+
+/// A single lexed token with its byte `Span` in the input source.
+@derive(Eq, Show)
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+}
+
+/// Human-readable description of a `TokenKind` for error diagnostics.
+pub fn TokenKind.describe(k: TokenKind) -> str {
+    match k {
+        .NewLine => "newline",
+        .Ident(s) => "identifier `$s`",
+        .Keyword(s) => "keyword `$s`",
+        .Literal(_) => "literal",
+        .Param(s) => "parameter `$$$s`",
+        .Range { .. } => "`..`",
+        .SString(_) => "s-string",
+        .FString(_) => "f-string",
+        .Pipe => "`|`",
+        .LParen => "`(`",
+        .RParen => "`)`",
+        .LBrace => "`{`",
+        .RBrace => "`}`",
+        .LBracket => "`[`",
+        .RBracket => "`]`",
+        .Comma => "`,`",
+        .Dot => "`.`",
+        .Colon => "`:`",
+        .Assign => "`=`",
+        .Plus => "`+`",
+        .Minus => "`-`",
+        .Star => "`*`",
+        .Slash => "`/`",
+        .Percent => "`%`",
+        .Lt => "`<`",
+        .Gt => "`>`",
+        .Bang => "`!`",
+        .ArrowThin => "`->`",
+        .ArrowFat => "`=>`",
+        .Eq => "`==`",
+        .Ne => "`!=`",
+        .Gte => "`>=`",
+        .Lte => "`<=`",
+        .RegexSearch => "`~=`",
+        .And => "`&&`",
+        .Or => "`||`",
+        .Coalesce => "`??`",
+        .DivInt => "`//`",
+        .Pow => "`**`",
+        .Annotate => "`@`",
+        .Comment(_) => "comment",
+        .DocComment(_) => "doc comment",
+        .Eof => "end of input",
+    }
+}
+
+priv fn is_inline_ws(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn is_ident_start_byte(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == '_' || b >= 128u8
+}
+
+priv fn is_keyword_word(s: str) -> bool {
+    s == "let" || s == "into" || s == "case" || s == "prql" || s == "type"
+        || s == "module" || s == "internal" || s == "func" || s == "import"
+        || s == "enum"
+}
+
+priv fn is_interval_unit(s: str) -> bool {
+    s == "microseconds" || s == "milliseconds" || s == "seconds" || s == "minutes"
+        || s == "hours" || s == "days" || s == "weeks" || s == "months"
+        || s == "years"
+}
+
+priv fn has_valid_num_separators(digits: [u8]) -> bool {
+    let n: u64 = digits.len()
+    if n == 0u64 {
+        return false
+    }
+    if digits[0u64] == '_' || digits[n - 1u64] == '_' {
+        return false
+    }
+    for i in 1u64..n {
+        if digits[i] == '_' && digits[i - 1u64] == '_' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a' + 10u8).to_u32())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A' + 10u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn parse_radix_i64(digits: [u8], base: u64, span: Span, src: str) -> i64 fails { PrqlError } {
+    if !has_valid_num_separators(digits) {
+        fail PrqlError.at(.Lex, "E0003", "invalid underscore placement in integer literal", span, src)
+    }
+    let acc: u64 = 0u64
+    let max_i64: u64 = 9223372036854775807u64
+    for i in 0u64..digits.len() {
+        let b: u8 = digits[i]
+        if b == '_' {
+            continue
+        }
+        let d_opt: Option<u32> = hex_val(b)
+        let d: u64 = match d_opt {
+            .Some(v) => v.to_u64(),
+            .None => fail PrqlError.at(.Lex, "E0004", "invalid digit in integer literal", span, src),
+        }
+        if d >= base {
+            fail PrqlError.at(.Lex, "E0004", "digit out of range for radix", span, src)
+        }
+        if acc > (max_i64 - d) / base {
+            fail PrqlError.at(.Lex, "E0005", "integer literal overflows i64", span, src)
+        }
+        acc = acc * base + d
+    }
+    acc.to_i64()
+}
+
+priv fn lex_quoted_string(
+    bytes: [u8],
+    src: str,
+    start_pos: u64,
+    quote: u8,
+    allow_escapes: bool,
+) -> (str, u64) fails { PrqlError } {
+    let n: u64 = bytes.len()
+    let pos: u64 = start_pos
+    let open_count: u64 = 0u64
+    while pos < n && bytes[pos] == quote {
+        open_count += 1u64
+        pos += 1u64
+    }
+    // Even number of consecutive quotes is an empty string (`""`, `''`, `""""`).
+    if (open_count % 2u64) == 0u64 {
+        return ("", pos)
+    }
+    let out: std.text.Builder = std.text.Builder.with_capacity(32u64)
+    while pos < n {
+        if bytes[pos] == quote {
+            let run: u64 = 0u64
+            while pos + run < n && bytes[pos + run] == quote && run < open_count {
+                run += 1u64
+            }
+            if run == open_count {
+                return (out.finish(), pos + open_count)
+            }
+        }
+        let b: u8 = bytes[pos]
+        if allow_escapes && b == '\\' {
+            pos += 1u64
+            if pos >= n {
+                out.push_byte('\\')
+                break
+            }
+            let esc: u8 = bytes[pos]
+            pos += 1u64
+            if esc == '\\' {
+                out.push_byte('\\')
+            } else if esc == '/' {
+                out.push_byte('/')
+            } else if esc == 'b' {
+                out.push_byte(8u8)
+            } else if esc == 'f' {
+                out.push_byte(12u8)
+            } else if esc == 'n' {
+                out.push_byte('\n')
+            } else if esc == 'r' {
+                out.push_byte('\r')
+            } else if esc == 't' {
+                out.push_byte('\t')
+            } else if esc == quote && quote < 128u8 {
+                out.push_byte(quote)
+            } else if esc == 'x' {
+                if pos + 2u64 <= n {
+                    let h0: Option<u32> = hex_val(bytes[pos])
+                    let h1: Option<u32> = hex_val(bytes[pos + 1u64])
+                    match (h0, h1) {
+                        (.Some(a), .Some(c)) => {
+                            let cp: u32 = (a << 4u32) | c
+                            let _ = out.push_scalar(cp)
+                            pos += 2u64
+                        },
+                        _ => out.push_byte('x'),
+                    }
+                } else {
+                    out.push_byte('x')
+                }
+            } else if esc == 'u' && pos < n && bytes[pos] == '{' {
+                let save: u64 = pos
+                pos += 1u64
+                let cp: u32 = 0u32
+                let digits: u64 = 0u64
+                while pos < n && digits < 6u64 {
+                    if hex_val(bytes[pos]) is .Some(v) {
+                        cp = (cp << 4u32) | v
+                        digits += 1u64
+                        pos += 1u64
+                    } else {
+                        break
+                    }
+                }
+                let valid_scalar: bool = digits > 0u64
+                    && pos < n
+                    && bytes[pos] == '}'
+                    && cp <= 0x10FFFFu32
+                    && !(cp >= 0xD800u32 && cp <= 0xDFFFu32)
+                if valid_scalar {
+                    pos += 1u64
+                    let _ = out.push_scalar(cp)
+                } else {
+                    pos = save
+                    out.push_byte('u')
+                }
+            } else if esc < 128u8 {
+                out.push_byte(esc)
+            } else {
+                let d: std.text.Decoded = std.text.decode_char(src, pos - 1u64)
+                let _ = out.push_scalar(d.c)
+                pos = (pos - 1u64) + d.len
+            }
+        } else if b < 128u8 {
+            out.push_byte(b)
+            pos += 1u64
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(src, pos)
+            let _ = out.push_scalar(d.c)
+            pos += d.len
+        }
+    }
+    fail PrqlError.at(
+        .Lex,
+        "E0001",
+        "unterminated string literal",
+        Span.new(start_pos, n),
+        src,
+    )
+}
+
+priv fn lex_raw_string(bytes: [u8], src: str, start_pos: u64, quote: u8) -> (str, u64) fails { PrqlError } {
+    let n: u64 = bytes.len()
+    let pos: u64 = start_pos + 1u64
+    let open_count: u64 = 0u64
+    while pos < n && bytes[pos] == quote {
+        open_count += 1u64
+        pos += 1u64
+    }
+    if (open_count % 2u64) == 0u64 {
+        return ("", pos)
+    }
+    let body_start: u64 = pos
+    while pos < n {
+        if bytes[pos] == quote {
+            let run: u64 = 0u64
+            while pos + run < n && bytes[pos + run] == quote && run < open_count {
+                run += 1u64
+            }
+            if run == open_count {
+                let text: str = src[body_start..pos].clone()
+                return (move text, pos + open_count)
+            }
+        }
+        if open_count == 1u64 && (bytes[pos] == '\n' || bytes[pos] == '\r') {
+            fail PrqlError.at(
+                .Lex,
+                "E0001",
+                "unterminated raw string literal",
+                Span.new(start_pos, pos),
+                src,
+            )
+        }
+        pos += 1u64
+    }
+    fail PrqlError.at(
+        .Lex,
+        "E0001",
+        "unterminated raw string literal",
+        Span.new(start_pos, n),
+        src,
+    )
+}
+
+priv fn is_n_digits(bytes: [u8], at: u64, count: u64) -> bool {
+    if at + count > bytes.len() {
+        return false
+    }
+    for i in 0u64..count {
+        if !std.text.is_ascii_digit(bytes[at + i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn push_ascii_if_valid(mut out: std.text.Builder, b: u8) {
+    if b < 128u8 {
+        out.push_byte(b)
+    }
+}
+
+priv fn scan_time_part(bytes: [u8], start: u64) -> Option<(str, u64)> {
+    let n: u64 = bytes.len()
+    if !is_n_digits(bytes, start, 2u64) {
+        return .None
+    }
+    let out: std.text.Builder = std.text.Builder.with_capacity(24u64)
+    let pos: u64 = start
+    push_ascii_if_valid(mut out, bytes[pos])
+    push_ascii_if_valid(mut out, bytes[pos + 1u64])
+    pos += 2u64
+    // Optional :MM
+    if pos + 3u64 <= n && bytes[pos] == ':' && is_n_digits(bytes, pos + 1u64, 2u64) {
+        out.push_byte(':')
+        push_ascii_if_valid(mut out, bytes[pos + 1u64])
+        push_ascii_if_valid(mut out, bytes[pos + 2u64])
+        pos += 3u64
+        // Optional :SS
+        if pos + 3u64 <= n && bytes[pos] == ':' && is_n_digits(bytes, pos + 1u64, 2u64) {
+            out.push_byte(':')
+            push_ascii_if_valid(mut out, bytes[pos + 1u64])
+            push_ascii_if_valid(mut out, bytes[pos + 2u64])
+            pos += 3u64
+        }
+    }
+    // Optional .ffffff (1..=6 digits)
+    if pos + 2u64 <= n && bytes[pos] == '.' && std.text.is_ascii_digit(bytes[pos + 1u64]) {
+        out.push_byte('.')
+        pos += 1u64
+        let frac: u64 = 0u64
+        while pos < n && frac < 6u64 && std.text.is_ascii_digit(bytes[pos]) {
+            push_ascii_if_valid(mut out, bytes[pos])
+            pos += 1u64
+            frac += 1u64
+        }
+    }
+    // Optional timezone: Z or +/-HH:?MM
+    if pos < n && bytes[pos] == 'Z' {
+        out.push_byte('Z')
+        pos += 1u64
+    } else if pos + 5u64 <= n && (bytes[pos] == '+' || bytes[pos] == '-') && is_n_digits(bytes, pos + 1u64, 2u64) {
+        let sign: u8 = bytes[pos]
+        let h0: u8 = bytes[pos + 1u64]
+        let h1: u8 = bytes[pos + 2u64]
+        let after_hr: u64 = pos + 3u64
+        let min_pos: u64 = if after_hr < n && bytes[after_hr] == ':' {
+            after_hr + 1u64
+        } else {
+            after_hr
+        }
+        if is_n_digits(bytes, min_pos, 2u64) {
+            push_ascii_if_valid(mut out, sign)
+            push_ascii_if_valid(mut out, h0)
+            push_ascii_if_valid(mut out, h1)
+            push_ascii_if_valid(mut out, bytes[min_pos])
+            push_ascii_if_valid(mut out, bytes[min_pos + 1u64])
+            pos = min_pos + 2u64
+        }
+    }
+    .Some((out.finish(), pos))
+}
+
+priv fn is_datetime_boundary(bytes: [u8], pos: u64) -> bool {
+    if pos >= bytes.len() {
+        return true
+    }
+    let b: u8 = bytes[pos]
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ',' || b == ')' || b == ']'
+        || b == '}' || b == '|' || b == '>' || b == '<' || b == '=' || b == '!'
+        || b == '+' || b == '-'
+        || (b == '.' && pos + 1u64 < bytes.len() && bytes[pos + 1u64] == '.')
+}
+
+priv fn lex_datetime(bytes: [u8], src: str, at_pos: u64) -> (Literal, u64) fails { PrqlError } {
+    let n: u64 = bytes.len()
+    let start: u64 = at_pos + 1u64
+    // Try YYYY-MM-DD (optionally followed by T<time>)
+    if start + 10u64 <= n
+        && is_n_digits(bytes, start, 4u64)
+        && bytes[start + 4u64] == '-'
+        && is_n_digits(bytes, start + 5u64, 2u64)
+        && bytes[start + 7u64] == '-'
+        && is_n_digits(bytes, start + 8u64, 2u64)
+    {
+        let date_end: u64 = start + 10u64
+        if date_end < n && bytes[date_end] == 'T' {
+            if scan_time_part(bytes, date_end + 1u64) is .Some((tstr, tend)) {
+                if is_datetime_boundary(bytes, tend) {
+                    let full: std.text.Builder = std.text.Builder.with_capacity(32u64)
+                    full.push_str(src[start..date_end])
+                    full.push_byte('T')
+                    full.push_str(tstr)
+                    return (.Timestamp(full.finish()), tend)
+                }
+            }
+            fail PrqlError.at(
+                .Lex,
+                "E0006",
+                "invalid timestamp literal",
+                Span.new(at_pos, date_end + 1u64),
+                src,
+            )
+        }
+        if is_datetime_boundary(bytes, date_end) {
+            return (.Date(src[start..date_end].clone()), date_end)
+        }
+        fail PrqlError.at(
+            .Lex,
+            "E0006",
+            "invalid date literal",
+            Span.new(at_pos, date_end),
+            src,
+        )
+    }
+    // Otherwise try standalone time literal `@12:30:00`
+    if scan_time_part(bytes, start) is .Some((tstr, tend)) {
+        if is_datetime_boundary(bytes, tend) && tstr.len() >= 2u64 {
+            return (.Time(move tstr), tend)
+        }
+    }
+    fail PrqlError.at(
+        .Lex,
+        "E0006",
+        "invalid date or time literal after `@`",
+        Span.new(at_pos, start + 1u64),
+        src,
+    )
+}
+
+priv fn lex_number_or_interval(bytes: [u8], src: str, start: u64) -> (Literal, u64) fails { PrqlError } {
+    let n: u64 = bytes.len()
+    let pos: u64 = start
+
+    // Prefixed integer bases: 0x, 0b, 0o
+    if bytes[pos] == '0' && pos + 1u64 < n {
+        let p: u8 = bytes[pos + 1u64]
+        if p == 'x' || p == 'X' || p == 'b' || p == 'B' || p == 'o' || p == 'O' {
+            let base: u64 = if p == 'x' || p == 'X' {
+                16u64
+            } else if p == 'b' || p == 'B' {
+                2u64
+            } else {
+                8u64
+            }
+            let dstart: u64 = pos + 2u64
+            let dend: u64 = dstart
+            while dend < n && (std.text.is_ascii_hexdigit(bytes[dend]) || bytes[dend] == '_') {
+                dend += 1u64
+            }
+            if dend == dstart {
+                fail PrqlError.at(.Lex, "E0004", "expected digits after radix prefix", Span.new(start, dend), src)
+            }
+            let eff_start: u64 = if bytes[dstart] == '_' { dstart + 1u64 } else { dstart }
+            let val: i64 = parse_radix_i64(bytes[eff_start..dend], base, Span.new(start, dend), src)?
+            return (.Integer(val), dend)
+        }
+    }
+
+    // Decimal integer part
+    let int_end: u64 = pos
+    while int_end < n && (std.text.is_ascii_digit(bytes[int_end]) || bytes[int_end] == '_') {
+        int_end += 1u64
+    }
+    let int_slice: [u8] = bytes[start..int_end]
+    if !has_valid_num_separators(int_slice) {
+        fail PrqlError.at(.Lex, "E0003", "invalid underscore placement in numeric literal", Span.new(start, int_end), src)
+    }
+
+    let is_float: bool = false
+    let num_end: u64 = int_end
+
+    // Fractional part: `.` followed by digit (or `_` then digit — rejected cleanly)
+    // Crucial: do NOT consume `..` (range operator)!
+    if num_end + 1u64 < n && bytes[num_end] == '.' && bytes[num_end + 1u64] != '.' {
+        if std.text.is_ascii_digit(bytes[num_end + 1u64]) || bytes[num_end + 1u64] == '_' {
+            is_float = true
+            let frac_start: u64 = num_end + 1u64
+            let frac_end: u64 = frac_start
+            while frac_end < n && (std.text.is_ascii_digit(bytes[frac_end]) || bytes[frac_end] == '_') {
+                frac_end += 1u64
+            }
+            if !has_valid_num_separators(bytes[frac_start..frac_end]) {
+                fail PrqlError.at(.Lex, "E0003", "invalid underscore in fractional part", Span.new(start, frac_end), src)
+            }
+            num_end = frac_end
+        }
+    }
+
+    // Optional exponent `e[+-]?digits`
+    if num_end < n && (bytes[num_end] == 'e' || bytes[num_end] == 'E') {
+        let exp_pos: u64 = num_end + 1u64
+        if exp_pos < n && (bytes[exp_pos] == '+' || bytes[exp_pos] == '-') {
+            exp_pos += 1u64
+        }
+        if exp_pos < n && std.text.is_ascii_digit(bytes[exp_pos]) {
+            is_float = true
+            while exp_pos < n && std.text.is_ascii_digit(bytes[exp_pos]) {
+                exp_pos += 1u64
+            }
+            num_end = exp_pos
+        }
+    }
+
+    // Interval literal (`5days`, `2hours`, `1_000milliseconds`) when integer followed by alpha unit
+    if !is_float && num_end < n && std.text.is_ascii_alpha(bytes[num_end]) {
+        let ustart: u64 = num_end
+        let uend: u64 = ustart
+        while uend < n && (std.text.is_ascii_alnum(bytes[uend]) || bytes[uend] == '_') {
+            uend += 1u64
+        }
+        let unit: view str = src[ustart..uend]
+        if is_interval_unit(unit) {
+            let val: i64 = parse_radix_i64(int_slice, 10u64, Span.new(start, int_end), src)?
+            return (.ValueAndUnit(ValueAndUnit { n: val, unit: unit.to_owned() }), uend)
+        }
+        fail PrqlError.at(
+            .Lex,
+            "E0007",
+            "unknown interval unit `$unit` after integer literal",
+            Span.new(start, uend),
+            src,
+        )
+    }
+
+    if !is_float {
+        let val: i64 = parse_radix_i64(int_slice, 10u64, Span.new(start, num_end), src)?
+        return (.Integer(val), num_end)
+    }
+
+    // Strip underscores and validate as finite f64
+    let clean: std.text.Builder = std.text.Builder.with_capacity(num_end - start)
+    for i in start..num_end {
+        let cb: u8 = bytes[i]
+        if cb != '_' && cb < 128u8 {
+            clean.push_byte(cb)
+        }
+    }
+    let clean_str: str = clean.finish()
+    let parsed: f64 = std.num.parse_f64(clean_str) catch {
+        std.Malformed { .. } => fail PrqlError.at(.Lex, "E0005", "invalid float literal `$clean_str`", Span.new(start, num_end), src),
+    }
+    if !(parsed == parsed) || parsed > 1.7976931348623157e308 || parsed < -1.7976931348623157e308 {
+        fail PrqlError.at(.Lex, "E0005", "float literal overflows finite f64", Span.new(start, num_end), src)
+    }
+    (.Float(move clean_str), num_end)
+}
+
+priv fn can_bind_range_right(bytes: [u8], pos: u64) -> bool {
+    if pos >= bytes.len() {
+        return false
+    }
+    let b: u8 = bytes[pos]
+    !(is_inline_ws(b) || b == '\n' || b == '\r' || b == ')' || b == ']' || b == '}'
+        || b == ',' || b == '|' || b == '#')
+}
+
+/// Try to consume a PRQL line continuation (`\n` + optional comments/spaces + `\`).
+/// Returns `.Some(new_pos)` if a line wrap was matched, else `.None`.
+priv fn try_line_wrap(bytes: [u8], nl_end: u64) -> Option<u64> {
+    let n: u64 = bytes.len()
+    let p: u64 = nl_end
+    while p < n {
+        while p < n && is_inline_ws(bytes[p]) {
+            p += 1u64
+        }
+        if p < n && bytes[p] == '#' {
+            while p < n && bytes[p] != '\n' && bytes[p] != '\r' {
+                p += 1u64
+            }
+            if p < n && bytes[p] == '\r' {
+                p += 1u64
+            }
+            if p < n && bytes[p] == '\n' {
+                p += 1u64
+            }
+            continue
+        }
+        if p < n && bytes[p] == '\\' {
+            return .Some(p + 1u64)
+        }
+        return .None
+    }
+    .None
+}
+
+/// Lex PRQL 0.13+ source text into a vector of `Token`s ending with `.Eof`.
+pub fn lex(src: str) -> Vec<Token> fails { PrqlError } {
+    let bytes: [u8] = src
+    let n: u64 = bytes.len()
+    let cap: u64 = (n / 4u64) + 8u64
+    let tokens: Vec<Token> = Vec.with_capacity<Token>(cap)
+    let pos: u64 = 0u64
+
+    while pos < n {
+        let had_ws: bool = false
+        while pos < n && is_inline_ws(bytes[pos]) {
+            had_ws = true
+            pos += 1u64
+        }
+        if pos >= n {
+            break
+        }
+        let start: u64 = pos
+        let b: u8 = bytes[pos]
+
+        // Newline or line continuation (`\n\` with optional comments)
+        if b == '\n' || b == '\r' {
+            let nl_end: u64 = if b == '\r' && pos + 1u64 < n && bytes[pos + 1u64] == '\n' {
+                pos + 2u64
+            } else {
+                pos + 1u64
+            }
+            if try_line_wrap(bytes, nl_end) is .Some(after_wrap) {
+                pos = after_wrap
+                continue
+            }
+            tokens.push(Token { kind: .NewLine, span: Span.new(start, nl_end) })
+            pos = nl_end
+            continue
+        }
+
+        // Comment `#` or doc comment `#!`
+        if b == '#' {
+            let is_doc: bool = pos + 1u64 < n && bytes[pos + 1u64] == '!'
+            let text_start: u64 = if is_doc { pos + 2u64 } else { pos + 1u64 }
+            let end: u64 = text_start
+            while end < n && bytes[end] != '\n' && bytes[end] != '\r' {
+                end += 1u64
+            }
+            let text: str = src[text_start..end].clone()
+            let kind: TokenKind = if is_doc { .DocComment(move text) } else { .Comment(move text) }
+            tokens.push(Token { kind: move kind, span: Span.new(start, end) })
+            pos = end
+            continue
+        }
+
+        // Range `..`
+        if b == '.' && pos + 1u64 < n && bytes[pos + 1u64] == '.' {
+            let end: u64 = pos + 2u64
+            let bind_left: bool = !had_ws && start > 0u64
+            let bind_right: bool = can_bind_range_right(bytes, end)
+            tokens.push(Token {
+                kind: .Range { bind_left, bind_right },
+                span: Span.new(start, end),
+            })
+            pos = end
+            continue
+        }
+
+        // Two-character operators
+        if pos + 1u64 < n {
+            let b1: u8 = bytes[pos + 1u64]
+            if b == '-' && b1 == '>' {
+                tokens.push(Token { kind: .ArrowThin, span: Span.new(start, start + 2u64) })
+                pos += 2u64
+                continue
+            }
+            if b == '=' && b1 == '>' {
+                tokens.push(Token { kind: .ArrowFat, span: Span.new(start, start + 2u64) })
+                pos += 2u64
+                continue
+            }
+            if b == '=' && b1 == '=' {
+                tokens.push(Token { kind: .Eq, span: Span.new(start, start + 2u64) })
+                pos += 2u64
+                continue
+            }
+            if b == '!' && b1 == '=' {
+                tokens.push(Token { kind: .Ne, span: Span.new(start, start + 2u64) })
+                pos += 2u64
+                continue
+            }
+            if b == '>' && b1 == '=' {
+                tokens.push(Token { kind: .Gte, span: Span.new(start, start + 2u64) })
+                pos += 2u64
+                continue
+            }
+            if b == '<' && b1 == '=' {
+                tokens.push(Token { kind: .Lte, span: Span.new(start, start + 2u64) })
+                pos += 2u64
+                continue
+            }
+            if b == '~' && b1 == '=' {
+                tokens.push(Token { kind: .RegexSearch, span: Span.new(start, start + 2u64) })
+                pos += 2u64
+                continue
+            }
+            if b == '&' && b1 == '&' {
+                tokens.push(Token { kind: .And, span: Span.new(start, start + 2u64) })
+                pos += 2u64
+                continue
+            }
+            if b == '|' && b1 == '|' {
+                tokens.push(Token { kind: .Or, span: Span.new(start, start + 2u64) })
+                pos += 2u64
+                continue
+            }
+            if b == '?' && b1 == '?' {
+                tokens.push(Token { kind: .Coalesce, span: Span.new(start, start + 2u64) })
+                pos += 2u64
+                continue
+            }
+            if b == '/' && b1 == '/' {
+                tokens.push(Token { kind: .DivInt, span: Span.new(start, start + 2u64) })
+                pos += 2u64
+                continue
+            }
+            if b == '*' && b1 == '*' {
+                tokens.push(Token { kind: .Pow, span: Span.new(start, start + 2u64) })
+                pos += 2u64
+                continue
+            }
+        }
+
+        // Prefixed strings: s"...", f"...", r"..." (or single-quoted)
+        if (b == 's' || b == 'f' || b == 'r') && pos + 1u64 < n && (bytes[pos + 1u64] == '"' || bytes[pos + 1u64] == '\'') {
+            let q: u8 = bytes[pos + 1u64]
+            if b == 'r' {
+                let (raw_text, end): (str, u64) = lex_raw_string(bytes, src, start, q)?
+                tokens.push(Token { kind: .Literal(.RawString(move raw_text)), span: Span.new(start, end) })
+                pos = end
+                continue
+            }
+            let (body, end): (str, u64) = lex_quoted_string(bytes, src, start + 1u64, q, true)?
+            let kind: TokenKind = if b == 's' { .SString(move body) } else { .FString(move body) }
+            tokens.push(Token { kind: move kind, span: Span.new(start, end) })
+            pos = end
+            continue
+        }
+
+        // Plain quoted strings `"..."` / `'...'` / `"""..."""`
+        if b == '"' || b == '\'' {
+            let (body, end): (str, u64) = lex_quoted_string(bytes, src, start, b, true)?
+            tokens.push(Token { kind: .Literal(.String(move body)), span: Span.new(start, end) })
+            pos = end
+            continue
+        }
+
+        // Parameter `$1`, `$name`, `$a.b`
+        if b == '$' {
+            let pstart: u64 = pos + 1u64
+            let pend: u64 = pstart
+            while pend < n && (std.text.is_ascii_alnum(bytes[pend]) || bytes[pend] == '_' || bytes[pend] == '.') {
+                pend += 1u64
+            }
+            if pend == pstart {
+                fail PrqlError.at(.Lex, "E0008", "expected parameter name after `$`", Span.new(start, pend), src)
+            }
+            let pname: str = src[pstart..pend].clone()
+            tokens.push(Token { kind: .Param(move pname), span: Span.new(start, pend) })
+            pos = pend
+            continue
+        }
+
+        // Date/time/timestamp `@2024-01-15` vs annotation `@`
+        if b == '@' {
+            if pos + 1u64 < n && std.text.is_ascii_digit(bytes[pos + 1u64]) {
+                let (lit, end): (Literal, u64) = lex_datetime(bytes, src, start)?
+                tokens.push(Token { kind: .Literal(move lit), span: Span.new(start, end) })
+                pos = end
+                continue
+            }
+            tokens.push(Token { kind: .Annotate, span: Span.new(start, start + 1u64) })
+            pos += 1u64
+            continue
+        }
+
+        // Backtick-quoted identifier `` `my col` ``
+        if b == '`' {
+            let end: u64 = pos + 1u64
+            while end < n && bytes[end] != '`' {
+                end += 1u64
+            }
+            if end >= n {
+                fail PrqlError.at(.Lex, "E0002", "unterminated backtick-quoted identifier", Span.new(start, n), src)
+            }
+            let name: str = src[start + 1u64..end].clone()
+            tokens.push(Token { kind: .Ident(move name), span: Span.new(start, end + 1u64) })
+            pos = end + 1u64
+            continue
+        }
+
+        // Numbers and duration intervals
+        if std.text.is_ascii_digit(b) {
+            let (lit, end): (Literal, u64) = lex_number_or_interval(bytes, src, start)?
+            tokens.push(Token { kind: .Literal(move lit), span: Span.new(start, end) })
+            pos = end
+            continue
+        }
+
+        // Single-character punctuation & operators
+        if b == '|' {
+            tokens.push(Token { kind: .Pipe, span: Span.new(start, start + 1u64) })
+            pos += 1u64
+            continue
+        }
+        if b == '(' {
+            tokens.push(Token { kind: .LParen, span: Span.new(start, start + 1u64) })
+            pos += 1u64
+            continue
+        }
+        if b == ')' {
+            tokens.push(Token { kind: .RParen, span: Span.new(start, start + 1u64) })
+            pos += 1u64
+            continue
+        }
+        if b == '{' {
+            tokens.push(Token { kind: .LBrace, span: Span.new(start, start + 1u64) })
+            pos += 1u64
+            continue
+        }
+        if b == '}' {
+            tokens.push(Token { kind: .RBrace, span: Span.new(start, start + 1u64) })
+            pos += 1u64
+            continue
+        }
+        if b == '[' {
+            tokens.push(Token { kind: .LBracket, span: Span.new(start, start + 1u64) })
+            pos += 1u64
+            continue
+        }
+        if b == ']' {
+            tokens.push(Token { kind: .RBracket, span: Span.new(start, start + 1u64) })
+            pos += 1u64
+            continue
+        }
+        if b == ',' {
+            tokens.push(Token { kind: .Comma, span: Span.new(start, start + 1u64) })
+            pos += 1u64
+            continue
+        }
+        if b == '.' {
+            tokens.push(Token { kind: .Dot, span: Span.new(start, start + 1u64) })
+            pos += 1u64
+            continue
+        }
+        if b == ':' {
+            tokens.push(Token { kind: .Colon, span: Span.new(start, start + 1u64) })
+            pos += 1u64
+            continue
+        }
+        if b == '=' {
+            tokens.push(Token { kind: .Assign, span: Span.new(start, start + 1u64) })
+            pos += 1u64
+            continue
+        }
+        if b == '+' {
+            tokens.push(Token { kind: .Plus, span: Span.new(start, start + 1u64) })
+            pos += 1u64
+            continue
+        }
+        if b == '-' {
+            tokens.push(Token { kind: .Minus, span: Span.new(start, start + 1u64) })
+            pos += 1u64
+            continue
+        }
+        if b == '*' {
+            tokens.push(Token { kind: .Star, span: Span.new(start, start + 1u64) })
+            pos += 1u64
+            continue
+        }
+        if b == '/' {
+            tokens.push(Token { kind: .Slash, span: Span.new(start, start + 1u64) })
+            pos += 1u64
+            continue
+        }
+        if b == '%' {
+            tokens.push(Token { kind: .Percent, span: Span.new(start, start + 1u64) })
+            pos += 1u64
+            continue
+        }
+        if b == '<' {
+            tokens.push(Token { kind: .Lt, span: Span.new(start, start + 1u64) })
+            pos += 1u64
+            continue
+        }
+        if b == '>' {
+            tokens.push(Token { kind: .Gt, span: Span.new(start, start + 1u64) })
+            pos += 1u64
+            continue
+        }
+        if b == '!' {
+            tokens.push(Token { kind: .Bang, span: Span.new(start, start + 1u64) })
+            pos += 1u64
+            continue
+        }
+
+        // Identifiers, keywords, and reserved literals (`true`, `false`, `null`)
+        if is_ident_start_byte(b) {
+            let end: u64 = start
+            while end < n {
+                let c: u8 = bytes[end]
+                if c < 128u8 {
+                    if std.text.is_ascii_alnum(c) || c == '_' {
+                        end += 1u64
+                    } else {
+                        break
+                    }
+                } else {
+                    let d: std.text.Decoded = std.text.decode_char(src, end)
+                    end += d.len
+                }
+            }
+            let word: view str = src[start..end]
+            let kind: TokenKind = if word == "true" {
+                .Literal(.Boolean(true))
+            } else if word == "false" {
+                .Literal(.Boolean(false))
+            } else if word == "null" {
+                .Literal(.Null)
+            } else if is_keyword_word(word) {
+                .Keyword(word.to_owned())
+            } else {
+                .Ident(word.to_owned())
+            }
+            tokens.push(Token { kind: move kind, span: Span.new(start, end) })
+            pos = end
+            continue
+        }
+
+        // Unexpected byte / character
+        let bad_end: u64 = if b < 128u8 {
+            start + 1u64
+        } else {
+            start + std.text.decode_char(src, start).len
+        }
+        let found: view str = src[start..bad_end]
+        fail PrqlError.at(
+            .Lex,
+            "E0009",
+            "unexpected character `$found`",
+            Span.new(start, bad_end),
+            src,
+        )
+    }
+
+    tokens.push(Token { kind: .Eof, span: Span.new(n, n) })
+    tokens
+}

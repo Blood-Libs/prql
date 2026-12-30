@@ -1,0 +1,179 @@
+/// Property-based and fuzz tests using `std.Tape`:
+/// 1. Lexer, parser, and compiler never trap on arbitrary token soup or raw printable bytes.
+/// 2. Roundtrip invariant: randomly generated valid PRQL pipelines satisfy `format_pl` fixed-point
+///    and compile cleanly across dialects.
+namespace prql
+
+priv fn pick_prql_piece(mut t: std.Tape) -> str {
+    let idx: u64 = t.pick(46u64)
+    match idx {
+        0u64 => "from",
+        1u64 => "filter",
+        2u64 => "derive",
+        3u64 => "select",
+        4u64 => "group",
+        5u64 => "aggregate",
+        6u64 => "sort",
+        7u64 => "take",
+        8u64 => "join",
+        9u64 => "window",
+        10u64 => "append",
+        11u64 => "remove",
+        12u64 => "intersect",
+        13u64 => "loop",
+        14u64 => "let",
+        15u64 => "case",
+        16u64 => "prql",
+        17u64 => "in",
+        18u64 => "null",
+        19u64 => "true",
+        20u64 => "false",
+        21u64 => "tracks",
+        22u64 => "col_a",
+        23u64 => "123",
+        24u64 => "3.14",
+        25u64 => "5days",
+        26u64 => "@2024-01-15",
+        27u64 => "\"str\"",
+        28u64 => "f\"{col_a}\"",
+        29u64 => "s\"RAW\"",
+        30u64 => "|",
+        31u64 => "->",
+        32u64 => "=>",
+        33u64 => "==",
+        34u64 => "!=",
+        35u64 => "??",
+        36u64 => "&&",
+        37u64 => "||",
+        38u64 => "..",
+        39u64 => "//",
+        40u64 => "(",
+        41u64 => ")",
+        42u64 => "{",
+        43u64 => "}",
+        44u64 => "[",
+        _ => "\n",
+    }
+}
+
+test "fuzz lexer, parser, and compiler never trap on arbitrary PRQL token soup" (seed: u64, mut t: std.Tape) {
+    let _seed: u64 = seed
+    let count: u64 = t.uint_span(1u64, 24u64)
+    let buf: std.text.Builder = std.text.Builder.with_capacity(128u64)
+    for i in 0u64..count {
+        if i > 0u64 && t.bool() {
+            buf.push_byte(' ')
+        }
+        buf.push_str(pick_prql_piece(mut t))
+    }
+    let query: str = buf.finish()
+    let lex_res: Result<Vec<Token>, PrqlError> = try lex(query)
+    let lex_ok: bool = match lex_res {
+        .Ok(toks) => !toks.is_empty() && toks[toks.len() - 1u64].kind == .Eof,
+        .Err(err) => !err.message.is_empty(),
+    }
+    assert lex_ok
+
+    let parse_res: Result<Module, PrqlError> = try parse(query)
+    match parse_res {
+        .Ok(m) => {
+            let fmt: str = format_pl(m)
+            let _ = try compile(query)
+            let _ = try parse(fmt)
+        },
+        .Err(err) => {
+            assert !err.message.is_empty()
+        },
+    }
+}
+
+test "fuzz lexer and parser never trap on arbitrary ASCII bytes" (seed: u64, mut t: std.Tape) {
+    let _seed: u64 = seed
+    let n: u64 = t.uint_span(0u64, 48u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        let ch: u8 = t.uint_span(9u64, 126u64).to_u8()
+        b.push_byte(ch)
+    }
+    let s: str = std.text.from_utf8_lossy(b.view_of())
+    let res: Result<str, PrqlError> = try compile(s)
+    let ok: bool = match res {
+        .Ok(sql) => !sql.is_empty(),
+        .Err(err) => !err.code.is_empty() && err.line >= 1u64 && err.col >= 1u64,
+    }
+    assert ok
+}
+
+priv fn pick_dialect(mut t: std.Tape) -> Dialect {
+    match t.pick(11u64) {
+        0u64 => .Generic,
+        1u64 => .Ansi,
+        2u64 => .Postgres,
+        3u64 => .Sqlite,
+        4u64 => .MySql,
+        5u64 => .BigQuery,
+        6u64 => .ClickHouse,
+        7u64 => .DuckDb,
+        8u64 => .MsSql,
+        9u64 => .Snowflake,
+        _ => .Redshift,
+    }
+}
+
+test "property valid generated PRQL pipelines roundtrip format_pl and compile across all 11 dialects" (seed: u64, mut t: std.Tape) {
+    let _seed: u64 = seed
+    let q: std.text.Builder = std.text.Builder.with_capacity(128u64)
+    let tbl: str = match t.pick(3u64) {
+        0u64 => "orders",
+        1u64 => "tracks",
+        _ => "invoices",
+    }
+    q.push_str("from ")
+    q.push_str(tbl)
+    q.push_byte('\n')
+
+    if t.bool() {
+        let thresh: u64 = t.uint_span(1u64, 500u64)
+        q.push_str("filter amount > ")
+        q.push_u64(thresh)
+        if t.bool() {
+            q.push_str(" && status != null")
+        }
+        q.push_byte('\n')
+    }
+
+    if t.bool() {
+        q.push_str("derive { doubled = amount * 2, label = name ?? \"none\" }\n")
+    }
+
+    if t.bool() {
+        q.push_str("group category (aggregate { total = sum amount, cnt = count this })\n")
+        if t.bool() {
+            q.push_str("filter total > 10\n")
+        }
+        q.push_str("sort {-total}\n")
+    } else {
+        q.push_str("select { id, amount }\n")
+        q.push_str("sort {+id}\n")
+    }
+
+    if t.bool() {
+        let lim: u64 = t.uint_span(1u64, 50u64)
+        q.push_str("take ")
+        q.push_u64(lim)
+        q.push_byte('\n')
+    }
+
+    let prql_src: str = q.finish()
+    let m1: Module = parse(prql_src)?
+    let formatted: str = format_pl(m1)
+    let m2: Module = parse(formatted)?
+    assert format_pl(m2) == formatted
+
+    let d: Dialect = pick_dialect(mut t)
+    let sql1: str = compile_with(prql_src, Options.default().with_dialect(d))?
+    let sql2: str = compile_with(formatted, Options.default().with_dialect(d))?
+    assert sql1 == sql2
+    assert sql1.contains("SELECT")
+    assert sql1.contains("FROM")
+}

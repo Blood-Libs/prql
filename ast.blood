@@ -1,0 +1,764 @@
+/// PRQL 0.13+ Pipeline Language (PL) Abstract Syntax Tree and canonical PL formatter.
+namespace prql
+
+/// Interval literal such as `5days`, `2hours`, `1years`.
+@derive(Eq, Show)
+pub struct ValueAndUnit {
+    pub n: i64,
+    pub unit: str,
+}
+
+/// PRQL literal values.
+/// Float literals store their validated canonical decimal string so formatting
+/// and equality are deterministic across VM, native LLVM, and WASM32.
+@derive(Eq, Show)
+pub enum Literal {
+    Null,
+    Integer(i64),
+    Float(str),
+    Boolean(bool),
+    String(str),
+    RawString(str),
+    Date(str),
+    Time(str),
+    Timestamp(str),
+    ValueAndUnit(ValueAndUnit),
+}
+
+/// Qualified PRQL identifier path (e.g. `tracks`, `std.math.round`, `e.*`).
+@derive(Eq, Show)
+pub struct Ident {
+    pub parts: Vec<str>,
+}
+
+/// Create a single-part `Ident`.
+pub fn Ident.single(name: str) -> Ident {
+    let parts: Vec<str> = []
+    parts.push(name.clone())
+    Ident { parts: move parts }
+}
+
+/// Create an `Ident` from a path vector.
+pub fn Ident.from_parts(move parts: Vec<str>) -> Ident {
+    Ident { parts: move parts }
+}
+
+/// Dot-joined string representation of an `Ident` (without backtick quoting).
+pub fn Ident.joined(id: Ident) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(24u64)
+    for i in 0u64..id.parts.len() {
+        if i > 0u64 {
+            b.push_byte('.')
+        }
+        b.push_str(id.parts[i])
+    }
+    b.finish()
+}
+
+/// Last component of an `Ident`, or `""` if empty.
+pub fn Ident.name(id: Ident) -> str {
+    if id.parts.is_empty() {
+        ""
+    } else {
+        id.parts[id.parts.len() - 1u64].clone()
+    }
+}
+
+/// Unary operators in PRQL expressions.
+@derive(Copy, Eq, Show)
+pub enum UnOp {
+    Neg,
+    Add,
+    Not,
+    EqSelf,
+}
+
+/// Binary operators in PRQL expressions.
+@derive(Copy, Eq, Show)
+pub enum BinOp {
+    Pow,
+    Mul,
+    DivInt,
+    DivFloat,
+    Mod,
+    Add,
+    Sub,
+    Eq,
+    Ne,
+    Gt,
+    Lt,
+    Gte,
+    Lte,
+    RegexSearch,
+    Coalesce,
+    And,
+    Or,
+}
+
+/// Canonical PRQL operator spelling for a `BinOp`.
+pub fn BinOp.symbol(op: BinOp) -> str {
+    match op {
+        .Pow => "**",
+        .Mul => "*",
+        .DivInt => "//",
+        .DivFloat => "/",
+        .Mod => "%",
+        .Add => "+",
+        .Sub => "-",
+        .Eq => "==",
+        .Ne => "!=",
+        .Gt => ">",
+        .Lt => "<",
+        .Gte => ">=",
+        .Lte => "<=",
+        .RegexSearch => "~=",
+        .Coalesce => "??",
+        .And => "&&",
+        .Or => "||",
+    }
+}
+
+/// Precedence level of a PRQL binary operator (higher binds tighter).
+pub fn BinOp.precedence(op: BinOp) -> u8 {
+    match op {
+        .Or => 1u8,
+        .And => 2u8,
+        .Coalesce => 3u8,
+        .Eq | .Ne | .Gt | .Lt | .Gte | .Lte | .RegexSearch => 4u8,
+        .Add | .Sub => 5u8,
+        .Mul | .DivInt | .DivFloat | .Mod => 6u8,
+        .Pow => 7u8,
+    }
+}
+
+/// Part of an interpolated `f"..."` or `s"..."` string.
+@derive(Eq, Show)
+pub enum InterpolateItem {
+    Text(str),
+    Expr { expr: Box<Expr>, format: Option<str> },
+}
+
+/// Range expression `start..end` (either side optional).
+@derive(Eq, Show)
+pub struct RangeExpr {
+    pub start: Option<Box<Expr>>,
+    pub end: Option<Box<Expr>>,
+}
+
+/// One branch `condition => value` inside `case [...]`.
+@derive(Eq, Show)
+pub struct SwitchCase {
+    pub condition: Box<Expr>,
+    pub value: Box<Expr>,
+}
+
+/// Named argument `name:value` in a transform or function call.
+@derive(Eq, Show)
+pub struct NamedArg {
+    pub name: str,
+    pub value: Expr,
+}
+
+/// Function parameter definition `name <ty>:default`.
+@derive(Eq, Show)
+pub struct FuncParam {
+    pub name: str,
+    pub ty: Option<str>,
+    pub default_value: Option<Box<Expr>>,
+}
+
+/// Expression kind in the PRQL PL AST.
+@derive(Eq, Show)
+pub enum ExprKind {
+    Literal(Literal),
+    Ident(Ident),
+    Param(str),
+    SString(Vec<InterpolateItem>),
+    FString(Vec<InterpolateItem>),
+    Unary { op: UnOp, expr: Box<Expr> },
+    Binary { left: Box<Expr>, op: BinOp, right: Box<Expr> },
+    Range(RangeExpr),
+    Tuple(Vec<Expr>),
+    Array(Vec<Expr>),
+    Pipeline(Vec<Expr>),
+    FuncCall { name: Box<Expr>, args: Vec<Expr>, named_args: Vec<NamedArg> },
+    Func {
+        params: Vec<FuncParam>,
+        named_params: Vec<FuncParam>,
+        return_ty: Option<str>,
+        body: Box<Expr>,
+    },
+    Case(Vec<SwitchCase>),
+    Internal(str),
+}
+
+/// A PRQL PL expression node with span, optional alias (`alias = expr`), and optional doc comment.
+@derive(Eq, Show)
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+    pub alias: Option<str>,
+    pub doc_comment: Option<str>,
+}
+
+/// Construct an unaliased PL `Expr`.
+pub fn Expr.new(move kind: ExprKind, span: Span) -> Expr {
+    Expr {
+        kind: move kind,
+        span,
+        alias: .None,
+        doc_comment: .None,
+    }
+}
+
+/// Header declaration `prql target:sql.postgres version:"0.13"`.
+@derive(Eq, Show)
+pub struct QueryDef {
+    pub target: Option<str>,
+    pub version: Option<str>,
+}
+
+/// Kind of variable/query definition statement.
+@derive(Copy, Eq, Show)
+pub enum VarDefKind {
+    Let,
+    Main,
+    Into,
+}
+
+/// Top-level or module-level statement kind.
+@derive(Eq, Show)
+pub enum StmtKind {
+    QueryDef(QueryDef),
+    VarDef {
+        name: str,
+        kind: VarDefKind,
+        ty: Option<str>,
+        value: Option<Box<Expr>>,
+    },
+    ModuleDef {
+        name: str,
+        stmts: Vec<Stmt>,
+    },
+    TypeDef {
+        name: str,
+        value: str,
+    },
+    ImportDef {
+        name: Ident,
+        alias: Option<str>,
+    },
+}
+
+/// Statement node with span, doc comment, and annotations.
+@derive(Eq, Show)
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: Span,
+    pub doc_comment: Option<str>,
+    pub annotations: Vec<Expr>,
+}
+
+/// Parsed PRQL program (sequence of statements).
+@derive(Eq, Show)
+pub struct Module {
+    pub stmts: Vec<Stmt>,
+}
+
+// ---------------------------------------------------------------------------
+// Canonical PL Formatter (`format_pl`)
+// ---------------------------------------------------------------------------
+
+priv fn is_prql_keyword_or_reserved(s: str) -> bool {
+    s == "let" || s == "into" || s == "case" || s == "prql" || s == "type"
+        || s == "module" || s == "internal" || s == "func" || s == "import"
+        || s == "enum" || s == "true" || s == "false" || s == "null"
+}
+
+priv fn ident_part_needs_backticks(s: str) -> bool {
+    if s == "*" {
+        return false
+    }
+    let bytes: [u8] = s
+    if bytes.is_empty() || is_prql_keyword_or_reserved(s) {
+        return true
+    }
+    let b0: u8 = bytes[0u64]
+    if !(std.text.is_ascii_alpha(b0) || b0 == '_') {
+        return true
+    }
+    for i in 1u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if !(std.text.is_ascii_alnum(b) || b == '_') {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_ident_part(mut out: std.text.Builder, part: str) {
+    if ident_part_needs_backticks(part) {
+        out.push_byte('`')
+        out.push_str(part)
+        out.push_byte('`')
+    } else {
+        out.push_str(part)
+    }
+}
+
+priv fn push_ident(mut out: std.text.Builder, id: Ident) {
+    for i in 0u64..id.parts.len() {
+        if i > 0u64 {
+            out.push_byte('.')
+        }
+        push_ident_part(mut out, id.parts[i])
+    }
+}
+
+priv fn push_escaped_string(mut out: std.text.Builder, s: str, quote: u8) {
+    out.push_byte(quote)
+    let bytes: [u8] = s
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b == quote {
+            out.push_byte('\\')
+            out.push_byte(quote)
+            i += 1u64
+        } else if b == '\\' {
+            out.push_str("\\\\")
+            i += 1u64
+        } else if b == '\n' {
+            out.push_str("\\n")
+            i += 1u64
+        } else if b == '\r' {
+            out.push_str("\\r")
+            i += 1u64
+        } else if b == '\t' {
+            out.push_str("\\t")
+            i += 1u64
+        } else if b < 128u8 {
+            out.push_byte(b)
+            i += 1u64
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(s, i)
+            let _ = out.push_scalar(d.c)
+            i += d.len
+        }
+    }
+    out.push_byte(quote)
+}
+
+priv fn push_literal(mut out: std.text.Builder, lit: Literal) {
+    match lit {
+        .Null => out.push_str("null"),
+        .Integer(n) => out.push_i64(n),
+        .Float(raw) => out.push_str(raw),
+        .Boolean(v) => out.push_bool(v),
+        .String(s) => push_escaped_string(mut out, s, '"'),
+        .RawString(s) => {
+            out.push_byte('r')
+            if !s.contains("\"") {
+                out.push_byte('"')
+                out.push_str(s)
+                out.push_byte('"')
+            } else {
+                out.push_byte('\'')
+                out.push_str(s)
+                out.push_byte('\'')
+            }
+        },
+        .Date(d) => {
+            out.push_byte('@')
+            out.push_str(d)
+        },
+        .Time(t) => {
+            out.push_byte('@')
+            out.push_str(t)
+        },
+        .Timestamp(ts) => {
+            out.push_byte('@')
+            out.push_str(ts)
+        },
+        .ValueAndUnit(vau) => {
+            out.push_i64(vau.n)
+            out.push_str(vau.unit)
+        },
+    }
+}
+
+priv fn push_interp_items(mut out: std.text.Builder, prefix: u8, items: Vec<InterpolateItem>) {
+    out.push_byte(prefix)
+    out.push_byte('"')
+    for i in 0u64..items.len() {
+        match items[i] {
+            .Text(s) => {
+                let bytes: [u8] = s
+                let k: u64 = 0u64
+                while k < bytes.len() {
+                    let b: u8 = bytes[k]
+                    if b == '{' {
+                        out.push_str("{{")
+                        k += 1u64
+                    } else if b == '}' {
+                        out.push_str("}}")
+                        k += 1u64
+                    } else if b == '"' {
+                        out.push_str("\\\"")
+                        k += 1u64
+                    } else if b == '\\' {
+                        out.push_str("\\\\")
+                        k += 1u64
+                    } else if b == '\n' {
+                        out.push_str("\\n")
+                        k += 1u64
+                    } else if b == '\r' {
+                        out.push_str("\\r")
+                        k += 1u64
+                    } else if b == '\t' {
+                        out.push_str("\\t")
+                        k += 1u64
+                    } else if b < 128u8 {
+                        out.push_byte(b)
+                        k += 1u64
+                    } else {
+                        let d: std.text.Decoded = std.text.decode_char(s, k)
+                        let _ = out.push_scalar(d.c)
+                        k += d.len
+                    }
+                }
+            },
+            .Expr { expr, format } => {
+                out.push_byte('{')
+                write_pl_expr(mut out, expr.view(), 0u64, false)
+                if format is .Some(fmt) {
+                    out.push_byte(':')
+                    out.push_str(fmt)
+                }
+                out.push_byte('}')
+            },
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn push_indent(mut out: std.text.Builder, indent: u64) {
+    for _ in 0u64..indent {
+        out.push_str("  ")
+    }
+}
+
+priv fn needs_arg_parens(e: Expr) -> bool {
+    if e.alias.is_some() {
+        return false
+    }
+    match e.kind {
+        .Pipeline(_) => true,
+        .FuncCall { .. } => true,
+        .Func { .. } => true,
+        .Binary { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn write_pl_expr(mut out: std.text.Builder, e: Expr, indent: u64, top_pipeline: bool) {
+    if e.alias is .Some(al) {
+        push_ident_part(mut out, al)
+        out.push_str(" = ")
+    }
+    match e.kind {
+        .Literal(lit) => push_literal(mut out, lit),
+        .Ident(id) => push_ident(mut out, id),
+        .Param(p) => {
+            out.push_byte('$')
+            out.push_str(p)
+        },
+        .SString(items) => push_interp_items(mut out, 's', items),
+        .FString(items) => push_interp_items(mut out, 'f', items),
+        .Unary { op, expr } => {
+            match op {
+                .Neg => out.push_byte('-'),
+                .Add => out.push_byte('+'),
+                .Not => out.push_byte('!'),
+                .EqSelf => out.push_str("=="),
+            }
+            let inner: view Expr = expr.view()
+            let wrap: bool = inner.kind is .Binary { .. } | .Pipeline(_) | .FuncCall { .. }
+            if wrap {
+                out.push_byte('(')
+                write_pl_expr(mut out, inner, indent, false)
+                out.push_byte(')')
+            } else {
+                write_pl_expr(mut out, inner, indent, false)
+            }
+        },
+        .Binary { left, op, right } => {
+            let my_prec: u8 = op.precedence()
+            let lv: view Expr = left.view()
+            let wrap_l: bool = match lv.kind {
+                .Binary { op: lop, .. } => lop.precedence() < my_prec || (op == .Pow && lop == .Pow),
+                .Pipeline(_) | .FuncCall { .. } | .Func { .. } => true,
+                _ => false,
+            }
+            if wrap_l {
+                out.push_byte('(')
+                write_pl_expr(mut out, lv, indent, false)
+                out.push_byte(')')
+            } else {
+                write_pl_expr(mut out, lv, indent, false)
+            }
+            out.push_byte(' ')
+            out.push_str(op.symbol())
+            out.push_byte(' ')
+            let rv: view Expr = right.view()
+            let wrap_r: bool = match rv.kind {
+                .Binary { op: rop, .. } => rop.precedence() < my_prec || (rop.precedence() == my_prec && op != .Pow),
+                .Pipeline(_) | .FuncCall { .. } | .Func { .. } => true,
+                _ => false,
+            }
+            if wrap_r {
+                out.push_byte('(')
+                write_pl_expr(mut out, rv, indent, false)
+                out.push_byte(')')
+            } else {
+                write_pl_expr(mut out, rv, indent, false)
+            }
+        },
+        .Range(r) => {
+            if r.start is .Some(st) {
+                write_pl_expr(mut out, st.view(), indent, false)
+            }
+            out.push_str("..")
+            if r.end is .Some(en) {
+                write_pl_expr(mut out, en.view(), indent, false)
+            }
+        },
+        .Tuple(items) => {
+            out.push_byte('{')
+            for i in 0u64..items.len() {
+                if i > 0u64 {
+                    out.push_str(", ")
+                }
+                write_pl_expr(mut out, items[i], indent, false)
+            }
+            out.push_byte('}')
+        },
+        .Array(items) => {
+            out.push_byte('[')
+            for i in 0u64..items.len() {
+                if i > 0u64 {
+                    out.push_str(", ")
+                }
+                write_pl_expr(mut out, items[i], indent, false)
+            }
+            out.push_byte(']')
+        },
+        .Pipeline(stages) => {
+            if top_pipeline {
+                for i in 0u64..stages.len() {
+                    if i > 0u64 {
+                        out.push_byte('\n')
+                        push_indent(mut out, indent)
+                    }
+                    write_pl_expr(mut out, stages[i], indent, false)
+                }
+            } else {
+                for i in 0u64..stages.len() {
+                    if i > 0u64 {
+                        out.push_str(" | ")
+                    }
+                    write_pl_expr(mut out, stages[i], indent, false)
+                }
+            }
+        },
+        .FuncCall { name, args, named_args } => {
+            write_pl_expr(mut out, name.view(), indent, false)
+            for i in 0u64..named_args.len() {
+                out.push_byte(' ')
+                push_ident_part(mut out, named_args[i].name)
+                out.push_byte(':')
+                if needs_arg_parens(named_args[i].value) {
+                    out.push_byte('(')
+                    write_pl_expr(mut out, named_args[i].value, indent, false)
+                    out.push_byte(')')
+                } else {
+                    write_pl_expr(mut out, named_args[i].value, indent, false)
+                }
+            }
+            for i in 0u64..args.len() {
+                out.push_byte(' ')
+                let wrap: bool = needs_arg_parens(args[i])
+                if wrap {
+                    out.push_byte('(')
+                    write_pl_expr(mut out, args[i], indent, false)
+                    out.push_byte(')')
+                } else {
+                    write_pl_expr(mut out, args[i], indent, false)
+                }
+            }
+        },
+        .Func { params, named_params, return_ty, body } => {
+            out.push_str("func")
+            for i in 0u64..params.len() {
+                out.push_byte(' ')
+                push_ident_part(mut out, params[i].name)
+                if params[i].ty is .Some(t) {
+                    out.push_byte('<')
+                    out.push_str(t)
+                    out.push_byte('>')
+                }
+            }
+            for i in 0u64..named_params.len() {
+                out.push_byte(' ')
+                push_ident_part(mut out, named_params[i].name)
+                if named_params[i].ty is .Some(t) {
+                    out.push_byte('<')
+                    out.push_str(t)
+                    out.push_byte('>')
+                }
+                if named_params[i].default_value is .Some(dv) {
+                    out.push_byte(':')
+                    write_pl_expr(mut out, dv.view(), indent, false)
+                }
+            }
+            out.push_str(" -> ")
+            if return_ty is .Some(rt) {
+                out.push_byte('<')
+                out.push_str(rt)
+                out.push_byte('>')
+                out.push_byte(' ')
+            }
+            let bv: view Expr = body.view()
+            if bv.kind is .Pipeline(_) {
+                out.push_byte('(')
+                write_pl_expr(mut out, bv, indent, false)
+                out.push_byte(')')
+            } else {
+                write_pl_expr(mut out, bv, indent, false)
+            }
+        },
+        .Case(cases) => {
+            out.push_str("case [")
+            for i in 0u64..cases.len() {
+                if i > 0u64 {
+                    out.push_str(", ")
+                }
+                write_pl_expr(mut out, cases[i].condition.view(), indent, false)
+                out.push_str(" => ")
+                write_pl_expr(mut out, cases[i].value.view(), indent, false)
+            }
+            out.push_byte(']')
+        },
+        .Internal(name) => {
+            out.push_str("internal ")
+            out.push_str(name)
+        },
+    }
+}
+
+priv fn write_pl_stmt(mut out: std.text.Builder, stmt: Stmt, indent: u64) {
+    if stmt.doc_comment is .Some(doc) {
+        push_indent(mut out, indent)
+        out.push_str("#!")
+        out.push_str(doc)
+        out.push_byte('\n')
+    }
+    for i in 0u64..stmt.annotations.len() {
+        push_indent(mut out, indent)
+        out.push_byte('@')
+        write_pl_expr(mut out, stmt.annotations[i], indent, false)
+        out.push_byte('\n')
+    }
+    push_indent(mut out, indent)
+    match stmt.kind {
+        .QueryDef(qd) => {
+            out.push_str("prql")
+            if qd.target is .Some(t) {
+                out.push_str(" target:")
+                out.push_str(t)
+            }
+            if qd.version is .Some(v) {
+                out.push_str(" version:")
+                push_escaped_string(mut out, v, '"')
+            }
+        },
+        .VarDef { name, kind, ty, value } => {
+            match kind {
+                .Let => {
+                    out.push_str("let ")
+                    push_ident_part(mut out, name)
+                    if ty is .Some(t) {
+                        out.push_byte('<')
+                        out.push_str(t)
+                        out.push_byte('>')
+                    }
+                    if value is .Some(v) {
+                        out.push_str(" = ")
+                        let vv: view Expr = v.view()
+                        if vv.kind is .Pipeline(_) {
+                            out.push_byte('(')
+                            write_pl_expr(mut out, vv, indent, false)
+                            out.push_byte(')')
+                        } else {
+                            write_pl_expr(mut out, vv, indent, false)
+                        }
+                    }
+                },
+                .Main => {
+                    if value is .Some(v) {
+                        write_pl_expr(mut out, v.view(), indent, true)
+                    }
+                },
+                .Into => {
+                    if value is .Some(v) {
+                        write_pl_expr(mut out, v.view(), indent, true)
+                        out.push_byte('\n')
+                        push_indent(mut out, indent)
+                        out.push_str("into ")
+                        push_ident_part(mut out, name)
+                    }
+                },
+            }
+        },
+        .ModuleDef { name, stmts } => {
+            out.push_str("module ")
+            push_ident_part(mut out, name)
+            out.push_str(" {\n")
+            for i in 0u64..stmts.len() {
+                write_pl_stmt(mut out, stmts[i], indent + 1u64)
+                out.push_byte('\n')
+            }
+            push_indent(mut out, indent)
+            out.push_byte('}')
+        },
+        .TypeDef { name, value } => {
+            out.push_str("type ")
+            push_ident_part(mut out, name)
+            out.push_str(" = ")
+            out.push_str(value)
+        },
+        .ImportDef { name, alias } => {
+            out.push_str("import ")
+            if alias is .Some(al) {
+                push_ident_part(mut out, al)
+                out.push_str(" = ")
+            }
+            push_ident(mut out, name)
+        },
+    }
+}
+
+/// Format a parsed PRQL PL `Module` back into canonical PRQL source text.
+pub fn format_pl(m: Module) -> str {
+    let out: std.text.Builder = std.text.Builder.with_capacity(128u64)
+    for i in 0u64..m.stmts.len() {
+        if i > 0u64 {
+            out.push_byte('\n')
+        }
+        write_pl_stmt(mut out, m.stmts[i], 0u64)
+    }
+    if !out.is_empty() {
+        out.push_byte('\n')
+    }
+    out.finish()
+}

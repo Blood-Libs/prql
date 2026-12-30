@@ -1,0 +1,1193 @@
+/// Recursive-descent + Pratt parser for PRQL 0.13+ Pipeline Language (PL) AST.
+/// Includes explicit recursion-depth limits to guard against stack exhaustion on hostile input.
+namespace prql
+
+/// Maximum expression/statement nesting depth accepted by the parser.
+pub const MAX_PARSE_DEPTH: u64 = 128u64
+
+priv struct Parser {
+    priv src: str,
+    priv tokens: Vec<Token>,
+    priv pos: u64,
+    priv depth: u64,
+}
+
+priv fn Parser.new(src: str, move tokens: Vec<Token>) -> Parser {
+    // Strip regular comments up front while keeping doc comments & newlines intact.
+    let filtered: Vec<Token> = Vec.with_capacity<Token>(tokens.len())
+    for tok in move tokens {
+        if !(tok.kind is .Comment(_)) {
+            filtered.push(move tok)
+        }
+    }
+    Parser {
+        src: src.clone(),
+        tokens: move filtered,
+        pos: 0u64,
+        depth: 0u64,
+    }
+}
+
+priv fn Parser.peek(p: Parser) -> view Token {
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos]
+    } else {
+        p.tokens[p.tokens.len() - 1u64]
+    }
+}
+
+priv fn Parser.peek_at(p: Parser, offset: u64) -> view Token {
+    let idx: u64 = p.pos + offset
+    if idx < p.tokens.len() {
+        p.tokens[idx]
+    } else {
+        p.tokens[p.tokens.len() - 1u64]
+    }
+}
+
+priv fn Parser.advance(mut p: Parser) -> Token {
+    if p.pos < p.tokens.len() {
+        let tok: Token = p.tokens[p.pos].clone()
+        p.pos += 1u64
+        tok
+    } else {
+        p.tokens[p.tokens.len() - 1u64].clone()
+    }
+}
+
+priv fn Parser.err(p: Parser, code: str, msg: str, span: Span) -> PrqlError {
+    PrqlError.at(.Parse, code, msg, span, p.src)
+}
+
+priv fn Parser.enter(mut p: Parser, span: Span) fails { PrqlError } {
+    if p.depth >= MAX_PARSE_DEPTH {
+        fail p.err("E0199", "maximum nesting depth exceeded ($MAX_PARSE_DEPTH)", span)
+    }
+    p.depth += 1u64
+}
+
+priv fn Parser.leave(mut p: Parser) {
+    if p.depth > 0u64 {
+        p.depth -= 1u64
+    }
+}
+
+priv fn Parser.skip_newlines(mut p: Parser) {
+    while p.peek().kind is .NewLine {
+        let _ = p.advance()
+    }
+}
+
+priv fn Parser.consume_doc_comments(mut p: Parser) -> Option<str> {
+    let acc: std.text.Builder = std.text.Builder.new()
+    let has: bool = false
+    while true {
+        if p.peek().kind is .DocComment(line) {
+            if has {
+                acc.push_byte('\n')
+            }
+            acc.push_str(line)
+            has = true
+            let _ = p.advance()
+            while p.peek().kind is .NewLine {
+                let _ = p.advance()
+            }
+        } else {
+            break
+        }
+    }
+    if has { .Some(acc.finish()) } else { .None }
+}
+
+priv fn Parser.is_stmt_starter(p: Parser) -> bool {
+    match p.peek().kind {
+        .Keyword(kw) => kw == "let" || kw == "module" || kw == "type" || kw == "enum"
+            || kw == "import" || kw == "prql",
+        .Annotate => true,
+        _ => false,
+    }
+}
+
+/// Parse an interpolated string body (`f"..."` or `s"..."`) into `InterpolateItem`s.
+priv fn parse_interpolation(raw: str, base_span: Span, src: str) -> Vec<InterpolateItem> fails { PrqlError } {
+    let bytes: [u8] = raw
+    let n: u64 = bytes.len()
+    let items: Vec<InterpolateItem> = []
+    let lit: std.text.Builder = std.text.Builder.new()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == '{' {
+            if i + 1u64 < n && bytes[i + 1u64] == '{' {
+                lit.push_byte('{')
+                i += 2u64
+                continue
+            }
+            if !lit.is_empty() {
+                items.push(.Text(lit.to_str()))
+                lit.clear()
+            }
+            i += 1u64
+            let expr_start: u64 = i
+            let depth: u64 = 1u64
+            let in_bt: bool = false
+            while i < n && depth > 0u64 {
+                let c: u8 = bytes[i]
+                if c == '`' {
+                    in_bt = !in_bt
+                } else if !in_bt {
+                    if c == '{' {
+                        depth += 1u64
+                    } else if c == '}' {
+                        depth -= 1u64
+                        if depth == 0u64 {
+                            break
+                        }
+                    }
+                }
+                i += 1u64
+            }
+            if depth != 0u64 {
+                fail PrqlError.at(.Parse, "E0110", "unclosed `{` in interpolated string", base_span, src)
+            }
+            let inner: view str = raw[expr_start..i]
+            i += 1u64 // consume '}'
+            if inner.is_empty() {
+                fail PrqlError.at(.Parse, "E0111", "empty `{}` interpolation placeholder", base_span, src)
+            }
+            // Split optional `:format` suffix (outside backticks)
+            let colon_pos: Option<u64> = .None
+            let ib: [u8] = inner
+            let bt: bool = false
+            for k in 0u64..ib.len() {
+                if ib[k] == '`' {
+                    bt = !bt
+                } else if !bt && ib[k] == ':' {
+                    colon_pos = .Some(k)
+                    break
+                }
+            }
+            let (expr_str, fmt_opt): (str, Option<str>) = match colon_pos {
+                .Some(cp) => (inner[0u64..cp].clone(), .Some(inner[cp + 1u64..inner.len()].clone())),
+                .None => (inner.to_owned(), .None),
+            }
+            let sub_toks: Vec<Token> = lex(expr_str)?
+            let sub_p: Parser = Parser.new(expr_str, move sub_toks)
+            let sub_expr: Expr = sub_p.parse_expr_call()?
+            if !(sub_p.peek().kind is .Eof) {
+                fail PrqlError.at(.Parse, "E0112", "unexpected trailing tokens in interpolated expression", base_span, src)
+            }
+            items.push(.Expr { expr: Box.new(move sub_expr), format: move fmt_opt })
+        } else if b == '}' {
+            if i + 1u64 < n && bytes[i + 1u64] == '}' {
+                lit.push_byte('}')
+                i += 2u64
+                continue
+            }
+            fail PrqlError.at(.Parse, "E0110", "unmatched `}` in interpolated string (escape with `}}`)", base_span, src)
+        } else if b < 128u8 {
+            lit.push_byte(b)
+            i += 1u64
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(raw, i)
+            let _ = lit.push_scalar(d.c)
+            i += d.len
+        }
+    }
+    if !lit.is_empty() {
+        items.push(.Text(lit.finish()))
+    }
+    items
+}
+
+priv fn Parser.parse_ident(mut p: Parser) -> Ident fails { PrqlError } {
+    let tok: Token = p.advance()
+    let first: str = match tok.kind {
+        .Ident(s) => s.clone(),
+        _ => fail p.err("E0101", "expected identifier, found ${tok.kind.describe()}", tok.span),
+    }
+    let parts: Vec<str> = []
+    parts.push(move first)
+    while p.peek().kind is .Dot {
+        let _ = p.advance()
+        match p.peek().kind {
+            .Ident(_) => {
+                let next_tok: Token = p.advance()
+                if next_tok.kind is .Ident(part) {
+                    parts.push(part.clone())
+                }
+            },
+            .Star => {
+                let _ = p.advance()
+                parts.push("*")
+                break
+            },
+            _ => {
+                let sp: Span = p.peek().span
+                fail p.err("E0101", "expected identifier or `*` after `.`", sp)
+            },
+        }
+    }
+    Ident.from_parts(move parts)
+}
+
+/// Skip balanced `<type_expr>` annotation and return its text.
+priv fn Parser.parse_type_annotation(mut p: Parser) -> Option<str> fails { PrqlError } {
+    if !(p.peek().kind is .Lt) {
+        return .None
+    }
+    let start_span: Span = p.advance().span
+    let depth: u64 = 1u64
+    let out: std.text.Builder = std.text.Builder.new()
+    while depth > 0u64 {
+        let tok: Token = p.advance()
+        match tok.kind {
+            .Eof => fail p.err("E0102", "unterminated `<type>` annotation", start_span),
+            .Lt => {
+                depth += 1u64
+                out.push_byte('<')
+            },
+            .Gt => {
+                depth -= 1u64
+                if depth > 0u64 {
+                    out.push_byte('>')
+                }
+            },
+            .Ident(s) => out.push_str(s),
+            .Keyword(s) => out.push_str(s),
+            .Dot => out.push_byte('.'),
+            .Comma => out.push_str(", "),
+            .LBracket => out.push_byte('['),
+            .RBracket => out.push_byte(']'),
+            .LBrace => out.push_byte('{'),
+            .RBrace => out.push_byte('}'),
+            .Pipe => out.push_str(" | "),
+            .ArrowThin => out.push_str(" -> "),
+            .Star => out.push_byte('*'),
+            .Assign => out.push_str(" = "),
+            .Range { .. } => out.push_str(".."),
+            _ => out.push_str(tok.kind.describe()),
+        }
+    }
+    .Some(out.finish())
+}
+
+priv fn Parser.parse_tuple(mut p: Parser) -> Expr fails { PrqlError } {
+    let open: Token = p.advance()
+    p.enter(open.span)?
+    let items: Vec<Expr> = []
+    while true {
+        p.skip_newlines()
+        let doc: Option<str> = p.consume_doc_comments()
+        p.skip_newlines()
+        if p.peek().kind is .RBrace {
+            let close: Token = p.advance()
+            p.leave()
+            return Expr.new(.Tuple(move items), Span.merge(open.span, close.span))
+        }
+        if p.peek().kind is .Eof {
+            p.leave()
+            fail p.err("E0103", "unterminated `{ ... }` tuple", open.span)
+        }
+        let elem: Expr = p.parse_maybe_aliased_nested()?
+        let item: Expr = if doc.is_some() && elem.doc_comment.is_none() {
+            Expr { kind: elem.kind, span: elem.span, alias: elem.alias, doc_comment: move doc }
+        } else {
+            elem
+        }
+        items.push(move item)
+        p.skip_newlines()
+        if p.peek().kind is .Comma {
+            let _ = p.advance()
+            continue
+        }
+        if p.peek().kind is .RBrace {
+            continue
+        }
+        let sp: Span = p.peek().span
+        let found: str = p.peek().kind.describe()
+        p.leave()
+        fail p.err("E0103", "expected `,` or `}` in tuple, found $found", sp)
+    }
+    p.leave()
+    Expr.new(.Tuple(move items), open.span)
+}
+
+priv fn Parser.parse_array(mut p: Parser) -> Expr fails { PrqlError } {
+    let open: Token = p.advance()
+    p.enter(open.span)?
+    let items: Vec<Expr> = []
+    while true {
+        p.skip_newlines()
+        if p.peek().kind is .RBracket {
+            let close: Token = p.advance()
+            p.leave()
+            return Expr.new(.Array(move items), Span.merge(open.span, close.span))
+        }
+        if p.peek().kind is .Eof {
+            p.leave()
+            fail p.err("E0104", "unterminated `[ ... ]` array", open.span)
+        }
+        let elem: Expr = p.parse_nested_expr()?
+        items.push(move elem)
+        p.skip_newlines()
+        if p.peek().kind is .Comma {
+            let _ = p.advance()
+            continue
+        }
+        if p.peek().kind is .RBracket {
+            continue
+        }
+        let sp: Span = p.peek().span
+        let found: str = p.peek().kind.describe()
+        p.leave()
+        fail p.err("E0104", "expected `,` or `]` in array, found $found", sp)
+    }
+    p.leave()
+    Expr.new(.Array(move items), open.span)
+}
+
+priv fn Parser.parse_case(mut p: Parser) -> Expr fails { PrqlError } {
+    let kw_tok: Token = p.advance()
+    p.enter(kw_tok.span)?
+    if !(p.peek().kind is .LBracket) {
+        let sp: Span = p.peek().span
+        p.leave()
+        fail p.err("E0105", "expected `[` after `case`", sp)
+    }
+    let _ = p.advance()
+    let branches: Vec<SwitchCase> = []
+    while true {
+        p.skip_newlines()
+        if p.peek().kind is .RBracket {
+            let close: Token = p.advance()
+            p.leave()
+            return Expr.new(.Case(move branches), Span.merge(kw_tok.span, close.span))
+        }
+        if p.peek().kind is .Eof {
+            p.leave()
+            fail p.err("E0105", "unterminated `case [...]` expression", kw_tok.span)
+        }
+        let cond: Expr = p.parse_func_call()?
+        if !(p.peek().kind is .ArrowFat) {
+            let sp: Span = p.peek().span
+            let found: str = p.peek().kind.describe()
+            p.leave()
+            fail p.err("E0105", "expected `=>` in `case` branch, found $found", sp)
+        }
+        let _ = p.advance()
+        p.skip_newlines()
+        let val: Expr = p.parse_func_call()?
+        branches.push(SwitchCase { condition: Box.new(move cond), value: Box.new(move val) })
+        p.skip_newlines()
+        if p.peek().kind is .Comma {
+            let _ = p.advance()
+            continue
+        }
+        if p.peek().kind is .RBracket {
+            continue
+        }
+        let sp: Span = p.peek().span
+        let found: str = p.peek().kind.describe()
+        p.leave()
+        fail p.err("E0105", "expected `,` or `]` after `case` branch, found $found", sp)
+    }
+    p.leave()
+    Expr.new(.Case(move branches), kw_tok.span)
+}
+
+priv fn Parser.parse_paren(mut p: Parser) -> Expr fails { PrqlError } {
+    let open: Token = p.advance()
+    p.enter(open.span)?
+    p.skip_newlines()
+    if p.peek().kind is .RParen {
+        let sp: Span = p.peek().span
+        p.leave()
+        fail p.err("E0106", "empty parentheses `()` are not a valid PRQL expression", Span.merge(open.span, sp))
+    }
+    let inner: Expr = p.parse_pipeline_in_parens()?
+    p.skip_newlines()
+    if !(p.peek().kind is .RParen) {
+        let sp: Span = p.peek().span
+        let found: str = p.peek().kind.describe()
+        p.leave()
+        fail p.err("E0106", "expected `)` to close parenthesized expression, found $found", sp)
+    }
+    let close: Token = p.advance()
+    p.leave()
+    Expr {
+        kind: inner.kind,
+        span: Span.merge(open.span, close.span),
+        alias: inner.alias,
+        doc_comment: inner.doc_comment,
+    }
+}
+
+priv fn Parser.parse_atom(mut p: Parser) -> Expr fails { PrqlError } {
+    let tok: view Token = p.peek()
+    match tok.kind {
+        .Literal(_) => {
+            let t: Token = p.advance()
+            if t.kind is .Literal(lit) {
+                Expr.new(.Literal(move lit), t.span)
+            } else {
+                Expr.new(.Literal(.Null), t.span)
+            }
+        },
+        .Ident(_) => {
+            let start: Span = tok.span
+            let id: Ident = p.parse_ident()?
+            let end_sp: Span = p.tokens[p.pos - 1u64].span
+            Expr.new(.Ident(move id), Span.merge(start, end_sp))
+        },
+        .Param(_) => {
+            let t: Token = p.advance()
+            if t.kind is .Param(name) {
+                Expr.new(.Param(move name), t.span)
+            } else {
+                Expr.new(.Param(""), t.span)
+            }
+        },
+        .SString(_) => {
+            let t: Token = p.advance()
+            if t.kind is .SString(raw) {
+                let items: Vec<InterpolateItem> = parse_interpolation(raw, t.span, p.src)?
+                Expr.new(.SString(move items), t.span)
+            } else {
+                Expr.new(.SString([]), t.span)
+            }
+        },
+        .FString(_) => {
+            let t: Token = p.advance()
+            if t.kind is .FString(raw) {
+                let items: Vec<InterpolateItem> = parse_interpolation(raw, t.span, p.src)?
+                Expr.new(.FString(move items), t.span)
+            } else {
+                Expr.new(.FString([]), t.span)
+            }
+        },
+        .LBrace => p.parse_tuple()?,
+        .LBracket => p.parse_array()?,
+        .LParen => p.parse_paren()?,
+        .Keyword(kw) if kw == "case" => p.parse_case()?,
+        .Keyword(kw) if kw == "internal" => {
+            let t: Token = p.advance()
+            let id: Ident = p.parse_ident()?
+            let end_sp: Span = p.tokens[p.pos - 1u64].span
+            Expr.new(.Internal(id.joined()), Span.merge(t.span, end_sp))
+        },
+        _ => {
+            let sp: Span = tok.span
+            let desc: str = tok.kind.describe()
+            fail p.err("E0100", "unexpected $desc while parsing expression", sp)
+        },
+    }
+}
+
+priv fn Parser.parse_unary(mut p: Parser) -> Expr fails { PrqlError } {
+    let op_opt: Option<UnOp> = match p.peek().kind {
+        .Minus => .Some(.Neg),
+        .Plus => .Some(.Add),
+        .Bang => .Some(.Not),
+        .Eq => .Some(.EqSelf),
+        _ => .None,
+    }
+    if op_opt is .Some(op) {
+        let t: Token = p.advance()
+        p.enter(t.span)?
+        let inner: Expr = p.parse_unary()?
+        p.leave()
+        let sp: Span = Span.merge(t.span, inner.span)
+        return Expr.new(.Unary { op, expr: Box.new(move inner) }, sp)
+    }
+    p.parse_atom()?
+}
+
+priv fn Parser.parse_range(mut p: Parser) -> Expr fails { PrqlError } {
+    // Prefix range: `..end` or `..`
+    if p.peek().kind is .Range { bind_right, .. } {
+        let rt: Token = p.advance()
+        if bind_right {
+            let end_expr: Expr = p.parse_unary()?
+            let sp: Span = Span.merge(rt.span, end_expr.span)
+            return Expr.new(.Range(RangeExpr { start: .None, end: .Some(Box.new(move end_expr)) }), sp)
+        }
+        return Expr.new(.Range(RangeExpr { start: .None, end: .None }), rt.span)
+    }
+    let lhs: Expr = p.parse_unary()?
+    if p.peek().kind is .Range { bind_left, bind_right } {
+        if bind_left {
+            let rt: Token = p.advance()
+            if bind_right {
+                let rhs: Expr = p.parse_unary()?
+                let sp: Span = Span.merge(lhs.span, rhs.span)
+                return Expr.new(.Range(RangeExpr {
+                    start: .Some(Box.new(move lhs)),
+                    end: .Some(Box.new(move rhs)),
+                }), sp)
+            }
+            let sp: Span = Span.merge(lhs.span, rt.span)
+            return Expr.new(.Range(RangeExpr {
+                start: .Some(Box.new(move lhs)),
+                end: .None,
+            }), sp)
+        }
+    }
+    lhs
+}
+
+priv fn peek_binop(k: TokenKind) -> Option<BinOp> {
+    match k {
+        .Pow => .Some(.Pow),
+        .Star => .Some(.Mul),
+        .DivInt => .Some(.DivInt),
+        .Slash => .Some(.DivFloat),
+        .Percent => .Some(.Mod),
+        .Plus => .Some(.Add),
+        .Minus => .Some(.Sub),
+        .Eq => .Some(.Eq),
+        .Ne => .Some(.Ne),
+        .Gt => .Some(.Gt),
+        .Lt => .Some(.Lt),
+        .Gte => .Some(.Gte),
+        .Lte => .Some(.Lte),
+        .RegexSearch => .Some(.RegexSearch),
+        .Coalesce => .Some(.Coalesce),
+        .And => .Some(.And),
+        .Or => .Some(.Or),
+        _ => .None,
+    }
+}
+
+priv fn Parser.parse_expr_prec(mut p: Parser, min_prec: u8) -> Expr fails { PrqlError } {
+    let lhs: Expr = p.parse_range()?
+    while true {
+        let op_opt: Option<BinOp> = peek_binop(p.peek().kind)
+        let op: BinOp = match op_opt {
+            .Some(o) => o,
+            .None => break,
+        }
+        let prec: u8 = op.precedence()
+        if prec < min_prec {
+            break
+        }
+        let op_tok: Token = p.advance()
+        p.enter(op_tok.span)?
+        let next_min: u8 = if op == .Pow { prec } else { prec + 1u8 }
+        let rhs: Expr = p.parse_expr_prec(next_min)?
+        p.leave()
+        let sp: Span = Span.merge(lhs.span, rhs.span)
+        lhs = Expr.new(.Binary { left: Box.new(move lhs), op, right: Box.new(move rhs) }, sp)
+    }
+    lhs
+}
+
+priv fn Parser.parse_expr(mut p: Parser) -> Expr fails { PrqlError } {
+    p.parse_expr_prec(1u8)?
+}
+
+priv fn can_start_arg(k: TokenKind) -> bool {
+    match k {
+        .Literal(_) | .Ident(_) | .Param(_) | .SString(_) | .FString(_)
+        | .LBrace | .LBracket | .LParen | .Range { .. }
+        | .Bang | .Plus | .Minus | .Eq => true,
+        .Keyword(kw) => kw == "case" || kw == "internal",
+        _ => false,
+    }
+}
+
+priv fn Parser.parse_maybe_aliased_expr(mut p: Parser) -> Expr fails { PrqlError } {
+    if p.peek().kind is .Ident(_) && p.peek_at(1u64).kind is .Assign {
+        let name_tok: Token = p.advance()
+        let alias_name: str = if name_tok.kind is .Ident(s) { s } else { "" }
+        let _ = p.advance() // '='
+        let inner: Expr = p.parse_expr()?
+        return Expr {
+            kind: inner.kind,
+            span: Span.merge(name_tok.span, inner.span),
+            alias: .Some(move alias_name),
+            doc_comment: inner.doc_comment,
+        }
+    }
+    p.parse_expr()?
+}
+
+priv fn Parser.parse_maybe_aliased_nested(mut p: Parser) -> Expr fails { PrqlError } {
+    if p.peek().kind is .Ident(_) && p.peek_at(1u64).kind is .Assign {
+        let name_tok: Token = p.advance()
+        let alias_name: str = if name_tok.kind is .Ident(s) { s.clone() } else { "" }
+        let _ = p.advance() // '='
+        let inner: Expr = p.parse_nested_expr()?
+        return Expr {
+            kind: inner.kind,
+            span: Span.merge(name_tok.span, inner.span),
+            alias: .Some(move alias_name),
+            doc_comment: inner.doc_comment,
+        }
+    }
+    p.parse_nested_expr()?
+}
+
+/// Check whether the current position starts an unprefixed lambda `p1 p2:default -> body`.
+priv fn Parser.looks_like_lambda(p: Parser) -> bool {
+    if p.peek().kind is .Keyword(kw) {
+        if kw == "func" {
+            return true
+        }
+    }
+    let idx: u64 = p.pos
+    let len: u64 = p.tokens.len()
+    // Zero-arg lambda `-> body`
+    if idx < len && p.tokens[idx].kind is .ArrowThin {
+        return true
+    }
+    while idx < len {
+        match p.tokens[idx].kind {
+            .ArrowThin => return true,
+            .Ident(_) => {
+                idx += 1u64
+                // Optional <type>
+                if idx < len && p.tokens[idx].kind is .Lt {
+                    let d: u64 = 1u64
+                    idx += 1u64
+                    while idx < len && d > 0u64 {
+                        if p.tokens[idx].kind is .Lt {
+                            d += 1u64
+                        } else if p.tokens[idx].kind is .Gt {
+                            d -= 1u64
+                        }
+                        idx += 1u64
+                    }
+                }
+                // Optional :default_val (single atom/unary/range/paren)
+                if idx < len && p.tokens[idx].kind is .Colon {
+                    idx += 1u64
+                    if idx < len && (p.tokens[idx].kind is .Minus | .Plus | .Bang) {
+                        idx += 1u64
+                    }
+                    if idx < len {
+                        match p.tokens[idx].kind {
+                            .Literal(_) | .Ident(_) | .Range { .. } => {
+                                idx += 1u64
+                                while idx < len && p.tokens[idx].kind is .Dot {
+                                    idx += 2u64
+                                }
+                                if idx < len && p.tokens[idx].kind is .Range { .. } {
+                                    idx += 1u64
+                                    if idx < len && (p.tokens[idx].kind is .Minus | .Plus) {
+                                        idx += 1u64
+                                    }
+                                    if idx < len && (p.tokens[idx].kind is .Literal(_) | .Ident(_)) {
+                                        idx += 1u64
+                                    }
+                                }
+                            },
+                            .LParen => {
+                                let d: u64 = 1u64
+                                idx += 1u64
+                                while idx < len && d > 0u64 {
+                                    if p.tokens[idx].kind is .LParen {
+                                        d += 1u64
+                                    } else if p.tokens[idx].kind is .RParen {
+                                        d -= 1u64
+                                    }
+                                    idx += 1u64
+                                }
+                            },
+                            _ => return false,
+                        }
+                    }
+                }
+            },
+            _ => return false,
+        }
+    }
+    false
+}
+
+priv fn Parser.parse_lambda(mut p: Parser) -> Expr fails { PrqlError } {
+    let start_span: Span = p.peek().span
+    p.enter(start_span)?
+    let has_func_kw: bool = false
+    if p.peek().kind is .Keyword(kw) {
+        if kw == "func" {
+            let _ = p.advance()
+            has_func_kw = true
+        }
+    }
+    let params: Vec<FuncParam> = []
+    let named_params: Vec<FuncParam> = []
+    while true {
+        if has_func_kw {
+            p.skip_newlines()
+        }
+        if p.peek().kind is .ArrowThin {
+            let _ = p.advance()
+            break
+        }
+        let pname_tok: Token = p.advance()
+        let pname: str = match pname_tok.kind {
+            .Ident(s) => s,
+            _ => {
+                p.leave()
+                fail p.err("E0107", "expected parameter name or `->` in function definition", pname_tok.span)
+            },
+        }
+        let ty: Option<str> = p.parse_type_annotation()?
+        let default_val: Option<Box<Expr>> = if p.peek().kind is .Colon {
+            let _ = p.advance()
+            let dv: Expr = p.parse_expr()?
+            .Some(Box.new(move dv))
+        } else {
+            .None
+        }
+        if default_val.is_some() {
+            named_params.push(FuncParam { name: move pname, ty: move ty, default_value: move default_val })
+        } else {
+            params.push(FuncParam { name: move pname, ty: move ty, default_value: .None })
+        }
+    }
+    if has_func_kw {
+        p.skip_newlines()
+    }
+    let return_ty: Option<str> = p.parse_type_annotation()?
+    if has_func_kw {
+        p.skip_newlines()
+    }
+    let body: Expr = p.parse_func_call()?
+    let end_sp: Span = body.span
+    p.leave()
+    Expr.new(
+        .Func {
+            params: move params,
+            named_params: move named_params,
+            return_ty: move return_ty,
+            body: Box.new(move body),
+        },
+        Span.merge(start_span, end_sp),
+    )
+}
+
+priv fn Parser.parse_func_call(mut p: Parser) -> Expr fails { PrqlError } {
+    let head: Expr = p.parse_expr()?
+    let args: Vec<Expr> = []
+    let named_args: Vec<NamedArg> = []
+    let end_sp: Span = head.span
+
+    while can_start_arg(p.peek().kind) {
+        // Named argument `ident:expr`
+        if p.peek().kind is .Ident(_) && p.peek_at(1u64).kind is .Colon {
+            let name_tok: Token = p.advance()
+            let arg_name: str = if name_tok.kind is .Ident(s) { s } else { "" }
+            let _ = p.advance() // ':'
+            let val: Expr = p.parse_expr()?
+            end_sp = val.span
+            for existing in named_args {
+                if existing.name == arg_name {
+                    fail p.err("E0108", "argument `$arg_name` is used multiple times", name_tok.span)
+                }
+            }
+            named_args.push(NamedArg { name: move arg_name, value: move val })
+            continue
+        }
+        let arg: Expr = p.parse_maybe_aliased_expr()?
+        end_sp = arg.span
+        args.push(move arg)
+    }
+
+    if args.is_empty() && named_args.is_empty() {
+        return head
+    }
+    let start_sp: Span = head.span
+    Expr.new(
+        .FuncCall { name: Box.new(move head), args: move args, named_args: move named_args },
+        Span.merge(start_sp, end_sp),
+    )
+}
+
+priv fn Parser.parse_nested_expr(mut p: Parser) -> Expr fails { PrqlError } {
+    if p.looks_like_lambda() {
+        p.parse_lambda()?
+    } else {
+        p.parse_func_call()?
+    }
+}
+
+/// Parse an expression that may be a lambda, function call, or inline `|` pipeline (for `let` RHS).
+priv fn Parser.parse_expr_call(mut p: Parser) -> Expr fails { PrqlError } {
+    if p.looks_like_lambda() {
+        return p.parse_lambda()?
+    }
+    let first: Expr = p.parse_maybe_aliased_nested()?
+    if !(p.peek().kind is .Pipe) {
+        return first
+    }
+    let start_sp: Span = first.span
+    let end_sp: Span = first.span
+    let stages: Vec<Expr> = []
+    stages.push(move first)
+    while p.peek().kind is .Pipe {
+        let _ = p.advance()
+        let stage: Expr = p.parse_maybe_aliased_nested()?
+        end_sp = stage.span
+        stages.push(move stage)
+    }
+    Expr.new(.Pipeline(move stages), Span.merge(start_sp, end_sp))
+}
+
+/// Parse a pipeline inside `(...)` where both `|` and newlines separate stages.
+priv fn Parser.parse_pipeline_in_parens(mut p: Parser) -> Expr fails { PrqlError } {
+    p.skip_newlines()
+    let doc0: Option<str> = p.consume_doc_comments()
+    p.skip_newlines()
+    let first: Expr = p.parse_maybe_aliased_nested()?
+    let first_with_doc: Expr = if doc0.is_some() && first.doc_comment.is_none() {
+        Expr { kind: first.kind, span: first.span, alias: first.alias, doc_comment: move doc0 }
+    } else {
+        first
+    }
+    let start_sp: Span = first_with_doc.span
+    let end_sp: Span = first_with_doc.span
+    let stages: Vec<Expr> = []
+    stages.push(move first_with_doc)
+
+    while true {
+        let saw_sep: bool = false
+        while p.peek().kind is .NewLine | .Pipe {
+            saw_sep = true
+            let _ = p.advance()
+        }
+        let doc: Option<str> = p.consume_doc_comments()
+        while p.peek().kind is .NewLine {
+            saw_sep = true
+            let _ = p.advance()
+        }
+        if !saw_sep || (p.peek().kind is .RParen | .Eof) {
+            break
+        }
+        let stage: Expr = p.parse_maybe_aliased_nested()?
+        end_sp = stage.span
+        let st_doc: Expr = if doc.is_some() && stage.doc_comment.is_none() {
+            Expr { kind: stage.kind, span: stage.span, alias: stage.alias, doc_comment: move doc }
+        } else {
+            stage
+        }
+        stages.push(move st_doc)
+    }
+
+    if stages.len() == 1u64 {
+        let only: Expr = stages.pop() catch { std.NotFound => Expr.new(.Literal(.Null), start_sp) }
+        return only
+    }
+    Expr.new(.Pipeline(move stages), Span.merge(start_sp, end_sp))
+}
+
+priv fn Parser.parse_query_def(mut p: Parser, move doc: Option<str>, move annotations: Vec<Expr>) -> Stmt fails { PrqlError } {
+    let start_tok: Token = p.advance() // `prql`
+    let target: Option<str> = .None
+    let version: Option<str> = .None
+    let seen_target: bool = false
+    let seen_version: bool = false
+    let end_sp: Span = start_tok.span
+
+    while p.peek().kind is .Ident(_) && p.peek_at(1u64).kind is .Colon {
+        let key_tok: Token = p.advance()
+        let key: str = if key_tok.kind is .Ident(s) { s } else { "" }
+        let _ = p.advance() // ':'
+        let val: Expr = p.parse_expr()?
+        end_sp = val.span
+        if key == "target" {
+            if seen_target {
+                fail p.err("E0120", "duplicate query definition argument `target`", key_tok.span)
+            }
+            seen_target = true
+            match val.kind {
+                .Ident(id) => target = .Some(id.joined()),
+                _ => fail p.err("E0121", "`target` in query header must be an identifier (e.g. `target:sql.postgres`)", val.span),
+            }
+        } else if key == "version" {
+            if seen_version {
+                fail p.err("E0120", "duplicate query definition argument `version`", key_tok.span)
+            }
+            seen_version = true
+            match val.kind {
+                .Literal(.String(v)) => version = .Some(move v),
+                _ => fail p.err("E0122", "`version` in query header must be a string literal", val.span),
+            }
+        } else {
+            fail p.err("E0123", "unknown query definition argument `$key`", key_tok.span)
+        }
+    }
+
+    if !(p.peek().kind is .NewLine | .Eof) {
+        let sp: Span = p.peek().span
+        fail p.err("E0124", "expected newline after `prql` query header", sp)
+    }
+    Stmt {
+        kind: .QueryDef(QueryDef { target: move target, version: move version }),
+        span: Span.merge(start_tok.span, end_sp),
+        doc_comment: move doc,
+        annotations: move annotations,
+    }
+}
+
+priv fn Parser.parse_let_stmt(mut p: Parser, move doc: Option<str>, move annotations: Vec<Expr>) -> Stmt fails { PrqlError } {
+    let start_tok: Token = p.advance() // `let`
+    let name_tok: Token = p.advance()
+    let name: str = match name_tok.kind {
+        .Ident(s) => s,
+        _ => fail p.err("E0130", "expected variable name after `let`", name_tok.span),
+    }
+    let ty: Option<str> = p.parse_type_annotation()?
+    let end_sp: Span = name_tok.span
+    let value: Option<Box<Expr>> = if p.peek().kind is .Assign {
+        let _ = p.advance()
+        let v: Expr = p.parse_expr_call()?
+        end_sp = v.span
+        .Some(Box.new(move v))
+    } else {
+        .None
+    }
+    Stmt {
+        kind: .VarDef { name: move name, kind: .Let, ty: move ty, value: move value },
+        span: Span.merge(start_tok.span, end_sp),
+        doc_comment: move doc,
+        annotations: move annotations,
+    }
+}
+
+priv fn Parser.parse_module_stmt(mut p: Parser, move doc: Option<str>, move annotations: Vec<Expr>) -> Stmt fails { PrqlError } {
+    let start_tok: Token = p.advance() // `module`
+    p.enter(start_tok.span)?
+    let name_tok: Token = p.advance()
+    let name: str = match name_tok.kind {
+        .Ident(s) => s,
+        _ => {
+            p.leave()
+            fail p.err("E0131", "expected module name after `module`", name_tok.span)
+        },
+    }
+    if !(p.peek().kind is .LBrace) {
+        let sp: Span = p.peek().span
+        p.leave()
+        fail p.err("E0131", "expected `{` after module name `$name`", sp)
+    }
+    let _ = p.advance()
+    let stmts: Vec<Stmt> = p.parse_stmt_list(true)?
+    if !(p.peek().kind is .RBrace) {
+        let sp: Span = p.peek().span
+        p.leave()
+        fail p.err("E0131", "expected `}` to close module `$name`", sp)
+    }
+    let close: Token = p.advance()
+    p.leave()
+    Stmt {
+        kind: .ModuleDef { name: move name, stmts: move stmts },
+        span: Span.merge(start_tok.span, close.span),
+        doc_comment: move doc,
+        annotations: move annotations,
+    }
+}
+
+priv fn Parser.parse_import_stmt(mut p: Parser, move doc: Option<str>, move annotations: Vec<Expr>) -> Stmt fails { PrqlError } {
+    let start_tok: Token = p.advance() // `import`
+    let alias: Option<str> = if p.peek().kind is .Ident(_) && p.peek_at(1u64).kind is .Assign {
+        let al_tok: Token = p.advance()
+        let _ = p.advance() // '='
+        if al_tok.kind is .Ident(s) { .Some(move s) } else { .None }
+    } else {
+        .None
+    }
+    let id: Ident = p.parse_ident()?
+    let end_sp: Span = p.tokens[p.pos - 1u64].span
+    Stmt {
+        kind: .ImportDef { name: move id, alias: move alias },
+        span: Span.merge(start_tok.span, end_sp),
+        doc_comment: move doc,
+        annotations: move annotations,
+    }
+}
+
+priv fn Parser.parse_type_or_enum_stmt(mut p: Parser, move doc: Option<str>, move annotations: Vec<Expr>) -> Stmt fails { PrqlError } {
+    let start_tok: Token = p.advance() // `type` or `enum`
+    let is_enum: bool = match start_tok.kind {
+        .Keyword(kw) => kw == "enum",
+        _ => false,
+    }
+    let name_tok: Token = p.advance()
+    let name: str = match name_tok.kind {
+        .Ident(s) => s,
+        _ => fail p.err("E0132", "expected type name", name_tok.span),
+    }
+    let val_out: std.text.Builder = std.text.Builder.new()
+    let end_sp: Span = name_tok.span
+    if is_enum {
+        let tup: Expr = p.parse_tuple()?
+        end_sp = tup.span
+        val_out.push_str("enum")
+    } else {
+        if !(p.peek().kind is .Assign) {
+            fail p.err("E0132", "expected `=` in type definition", p.peek().span)
+        }
+        let _ = p.advance()
+        while !(p.peek().kind is .NewLine | .Eof | .RBrace) {
+            let t: Token = p.advance()
+            end_sp = t.span
+            match t.kind {
+                .Ident(s) => val_out.push_str(s),
+                .Keyword(s) => val_out.push_str(s),
+                _ => val_out.push_str(t.kind.describe()),
+            }
+        }
+    }
+    Stmt {
+        kind: .TypeDef { name: move name, value: val_out.finish() },
+        span: Span.merge(start_tok.span, end_sp),
+        doc_comment: move doc,
+        annotations: move annotations,
+    }
+}
+
+/// Parse a top-level query pipeline (stages separated by `|` or newlines), optionally ending in `into name`.
+priv fn Parser.parse_main_or_into_stmt(
+    mut p: Parser,
+    move doc: Option<str>,
+    move annotations: Vec<Expr>,
+    stop_at_rbrace: bool,
+) -> Stmt fails { PrqlError } {
+    let first: Expr = p.parse_maybe_aliased_nested()?
+    let start_sp: Span = first.span
+    let end_sp: Span = first.span
+    let stages: Vec<Expr> = []
+    stages.push(move first)
+    let into_name: Option<str> = .None
+
+    while true {
+        let saw_sep: bool = false
+        while p.peek().kind is .NewLine | .Pipe {
+            saw_sep = true
+            let _ = p.advance()
+        }
+        if !saw_sep {
+            break
+        }
+        if p.peek().kind is .Eof || (stop_at_rbrace && (p.peek().kind is .RBrace)) {
+            break
+        }
+        // Check for `into <name>` terminator
+        if p.peek().kind is .Keyword(kw) {
+            if kw == "into" {
+                let _ = p.advance()
+                let nt: Token = p.advance()
+                let nm: str = match nt.kind {
+                    .Ident(s) => s,
+                    _ => fail p.err("E0133", "expected identifier after `into`", nt.span),
+                }
+                end_sp = nt.span
+                into_name = .Some(move nm)
+                break
+            }
+        }
+        // Stop pipeline if a new top-level declaration starts on this line
+        if p.is_stmt_starter() {
+            break
+        }
+        // Stop if doc comment precedes a top-level declaration
+        if p.peek().kind is .DocComment(_) {
+            let look: u64 = p.pos
+            while look < p.tokens.len() && (p.tokens[look].kind is .DocComment(_) | .NewLine) {
+                look += 1u64
+            }
+            if look < p.tokens.len() {
+                let next_starts_decl: bool = match p.tokens[look].kind {
+                    .Keyword(kw) => kw == "let" || kw == "module" || kw == "type"
+                        || kw == "enum" || kw == "import" || kw == "prql",
+                    .Annotate => true,
+                    .Eof | .RBrace => true,
+                    _ => false,
+                }
+                if next_starts_decl {
+                    break
+                }
+            }
+        }
+        let stage_doc: Option<str> = p.consume_doc_comments()
+        p.skip_newlines()
+        if p.peek().kind is .Eof || (stop_at_rbrace && (p.peek().kind is .RBrace)) || p.is_stmt_starter() {
+            break
+        }
+        let stage: Expr = p.parse_maybe_aliased_nested()?
+        end_sp = stage.span
+        let st: Expr = if stage_doc.is_some() && stage.doc_comment.is_none() {
+            Expr { kind: stage.kind, span: stage.span, alias: stage.alias, doc_comment: move stage_doc }
+        } else {
+            stage
+        }
+        stages.push(move st)
+    }
+
+    let val_expr: Expr = if stages.len() == 1u64 {
+        stages.pop() catch { std.NotFound => Expr.new(.Literal(.Null), start_sp) }
+    } else {
+        Expr.new(.Pipeline(move stages), Span.merge(start_sp, end_sp))
+    }
+    match into_name {
+        .Some(nm) => Stmt {
+            kind: .VarDef { name: move nm, kind: .Into, ty: .None, value: .Some(Box.new(move val_expr)) },
+            span: Span.merge(start_sp, end_sp),
+            doc_comment: move doc,
+            annotations: move annotations,
+        },
+        .None => Stmt {
+            kind: .VarDef { name: "main", kind: .Main, ty: .None, value: .Some(Box.new(move val_expr)) },
+            span: Span.merge(start_sp, end_sp),
+            doc_comment: move doc,
+            annotations: move annotations,
+        },
+    }
+}
+
+priv fn Parser.parse_stmt_list(mut p: Parser, stop_at_rbrace: bool) -> Vec<Stmt> fails { PrqlError } {
+    let stmts: Vec<Stmt> = []
+    while true {
+        p.skip_newlines()
+        let doc: Option<str> = p.consume_doc_comments()
+        p.skip_newlines()
+        if p.peek().kind is .Eof {
+            break
+        }
+        if stop_at_rbrace && (p.peek().kind is .RBrace) {
+            break
+        }
+        let annotations: Vec<Expr> = []
+        while p.peek().kind is .Annotate {
+            let _ = p.advance()
+            let ann: Expr = p.parse_expr()?
+            annotations.push(move ann)
+            p.skip_newlines()
+        }
+        let stmt: Stmt = match p.peek().kind {
+            .Keyword(kw) if kw == "prql" => p.parse_query_def(move doc, move annotations)?,
+            .Keyword(kw) if kw == "let" => p.parse_let_stmt(move doc, move annotations)?,
+            .Keyword(kw) if kw == "module" => p.parse_module_stmt(move doc, move annotations)?,
+            .Keyword(kw) if kw == "import" => p.parse_import_stmt(move doc, move annotations)?,
+            .Keyword(kw) if kw == "type" || kw == "enum" => p.parse_type_or_enum_stmt(move doc, move annotations)?,
+            _ => p.parse_main_or_into_stmt(move doc, move annotations, stop_at_rbrace)?,
+        }
+        stmts.push(move stmt)
+    }
+    stmts
+}
+
+/// Parse PRQL 0.13+ source text into a PL AST `Module`.
+pub fn parse(prql_src: str) -> Module fails { PrqlError } {
+    let tokens: Vec<Token> = lex(prql_src)?
+    let p: Parser = Parser.new(prql_src, move tokens)
+    let stmts: Vec<Stmt> = p.parse_stmt_list(false)?
+    if !(p.peek().kind is .Eof) {
+        let sp: Span = p.peek().span
+        let found: str = p.peek().kind.describe()
+        fail p.err("E0190", "unexpected trailing token $found", sp)
+    }
+    Module { stmts: move stmts }
+}

@@ -1,0 +1,158 @@
+/// Source spans and rich structured diagnostics for PRQL lexing, parsing, resolution, and SQL codegen.
+namespace prql
+
+/// Half-open byte span `[start, end)` in the original PRQL UTF-8 source.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Construct a new byte `Span`.
+pub fn Span.new(start: u64, end: u64) -> Span {
+    Span { start, end }
+}
+
+/// Empty span at byte offset `0`.
+pub fn Span.empty() -> Span {
+    Span { start: 0u64, end: 0u64 }
+}
+
+/// Merge two spans into the smallest covering span.
+pub fn Span.merge(a: Span, b: Span) -> Span {
+    let lo: u64 = if a.start < b.start { a.start } else { b.start }
+    let hi: u64 = if a.end > b.end { a.end } else { b.end }
+    Span { start: lo, end: hi }
+}
+
+/// 1-based line and column position computed from a byte offset in source text.
+@derive(Copy, Eq, Show)
+pub struct LineCol {
+    pub line: u64,
+    pub col: u64,
+}
+
+/// Compute 1-based `(line, col)` for byte offset `offset` inside `src`.
+pub fn line_col_at(src: str, offset: u64) -> LineCol {
+    let bytes: [u8] = src
+    let n: u64 = bytes.len()
+    let limit: u64 = if offset < n { offset } else { n }
+    let line: u64 = 1u64
+    let col: u64 = 1u64
+    let i: u64 = 0u64
+    while i < limit {
+        let b: u8 = bytes[i]
+        if b == '\n' {
+            line += 1u64
+            col = 1u64
+        } else if (b & 0xC0u8) != 0x80u8 {
+            col += 1u64
+        }
+        i += 1u64
+    }
+    LineCol { line, col }
+}
+
+/// Compiler stage that raised a `PrqlError`.
+@derive(Copy, Eq, Show)
+pub enum ErrorPhase {
+    Lex,
+    Parse,
+    Resolve,
+    Codegen,
+}
+
+/// Human-readable phase name.
+pub fn ErrorPhase.label(p: ErrorPhase) -> str {
+    match p {
+        .Lex => "lex",
+        .Parse => "parse",
+        .Resolve => "resolve",
+        .Codegen => "codegen",
+    }
+}
+
+/// Rich structured PRQL compiler error with diagnostic code, byte span, and 1-based line/column.
+@derive(Eq, Show)
+pub struct PrqlError {
+    pub phase: ErrorPhase,
+    pub code: str,
+    pub message: str,
+    pub span: Span,
+    pub line: u64,
+    pub col: u64,
+    pub hint: Option<str>,
+}
+
+/// Construct a `PrqlError` computing `line` and `col` from `src` and `span`.
+pub fn PrqlError.at(phase: ErrorPhase, code: str, message: str, span: Span, src: str) -> PrqlError {
+    let lc: LineCol = line_col_at(src, span.start)
+    PrqlError {
+        phase,
+        code: code.clone(),
+        message: message.clone(),
+        span,
+        line: lc.line,
+        col: lc.col,
+        hint: .None,
+    }
+}
+
+/// Construct a `PrqlError` without a source buffer (line/col default to 1:1 unless updated).
+pub fn PrqlError.simple(phase: ErrorPhase, code: str, message: str, span: Span) -> PrqlError {
+    PrqlError {
+        phase,
+        code: code.clone(),
+        message: message.clone(),
+        span,
+        line: 1u64,
+        col: 1u64,
+        hint: .None,
+    }
+}
+
+/// Attach a user-facing hint to an error.
+pub fn PrqlError.with_hint(move err: PrqlError, hint: str) -> PrqlError {
+    PrqlError {
+        phase: err.phase,
+        code: err.code,
+        message: err.message,
+        span: err.span,
+        line: err.line,
+        col: err.col,
+        hint: .Some(hint.clone()),
+    }
+}
+
+/// Attach accurate line/col coordinates from `src` to an error.
+pub fn PrqlError.with_source(move err: PrqlError, src: str) -> PrqlError {
+    let lc: LineCol = line_col_at(src, err.span.start)
+    PrqlError {
+        phase: err.phase,
+        code: err.code,
+        message: err.message,
+        span: err.span,
+        line: lc.line,
+        col: lc.col,
+        hint: err.hint,
+    }
+}
+
+/// Format a concise diagnostic string (e.g. `error[E0101] at 2:5: unexpected token`).
+pub fn PrqlError.display(e: PrqlError) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(64u64)
+    b.push_str("error[")
+    b.push_str(e.code)
+    b.push_str("] at ")
+    b.push_u64(e.line)
+    b.push_byte(':')
+    b.push_u64(e.col)
+    b.push_str(": ")
+    b.push_str(e.message)
+    if e.hint is .Some(h) {
+        b.push_str(" (hint: ")
+        b.push_str(h)
+        b.push_byte(')')
+    }
+    b.finish()
+}

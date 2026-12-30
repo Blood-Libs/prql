@@ -1,0 +1,196 @@
+/// Multi-dialect SQL codegen tests covering all 11 PRQL SQL dialects:
+/// Generic, Ansi, Postgres, Sqlite, MySql, BigQuery, ClickHouse, DuckDb, MsSql, Snowflake, Redshift.
+namespace prql
+
+priv fn compile_dialect(q: str, d: Dialect) -> str fails { PrqlError } {
+    compile_with(q, Options.default().with_dialect(d).with_format(false))?
+}
+
+test "identifier quoting across Generic, Postgres, MySQL, BigQuery, ClickHouse, MsSql, Snowflake, Redshift" {
+    let q: str = "from `my table` | select { `my col`, user, time, normal }"
+    let gen: str = compile_dialect(q, .Generic)?
+    assert gen == "SELECT \"my col\", \"user\", time, normal FROM \"my table\""
+
+    let mysql: str = compile_dialect(q, .MySql)?
+    assert mysql == "SELECT `my col`, `user`, time, normal FROM `my table`"
+
+    let bq: str = compile_dialect(q, .BigQuery)?
+    assert bq == "SELECT `my col`, `user`, time, normal FROM `my table`"
+
+    let ch: str = compile_dialect(q, .ClickHouse)?
+    assert ch == "SELECT `my col`, `user`, time, normal FROM `my table`"
+
+    let mssql: str = compile_dialect(q, .MsSql)?
+    assert mssql == "SELECT [my col], [user], time, normal FROM [my table]"
+
+    let sf: str = compile_dialect(q, .Snowflake)?
+    assert sf == "SELECT \"my col\", \"user\", \"time\", \"normal\" FROM \"my table\""
+
+    let rs: str = compile_dialect(q, .Redshift)?
+    assert rs == "SELECT \"my col\", \"user\", \"time\", normal FROM \"my table\""
+}
+
+test "LIMIT/OFFSET vs MsSql TOP/FETCH NEXT vs unbounded LIMIT on SQLite/MySQL/BigQuery/Snowflake" {
+    let q_limit: str = "from orders | sort {-created_at} | take 10"
+    assert compile_dialect(q_limit, .Postgres)? == "SELECT * FROM orders ORDER BY created_at DESC LIMIT 10"
+    assert compile_dialect(q_limit, .MsSql)? == "SELECT TOP 10 * FROM orders ORDER BY created_at DESC"
+
+    let q_range: str = "from orders | sort id | take 11..20"
+    assert compile_dialect(q_range, .Postgres)? == "SELECT * FROM orders ORDER BY id LIMIT 10 OFFSET 10"
+    assert compile_dialect(q_range, .MsSql)? == "SELECT * FROM orders ORDER BY id OFFSET 10 ROWS FETCH NEXT 10 ROWS ONLY"
+
+    // MsSql OFFSET without explicit sort synthesizes `ORDER BY (SELECT NULL)`
+    let q_range_nosort: str = "from orders | take 6..15"
+    assert compile_dialect(q_range_nosort, .MsSql)? == "SELECT * FROM orders ORDER BY (SELECT NULL) OFFSET 5 ROWS FETCH NEXT 10 ROWS ONLY"
+
+    // Unbounded offset (`take 101..`) emits i64::MAX limit on SQLite, MySQL, BigQuery, Snowflake
+    let q_unbounded: str = "from orders | sort id | take 101.."
+    assert compile_dialect(q_unbounded, .Postgres)? == "SELECT * FROM orders ORDER BY id OFFSET 100"
+    assert compile_dialect(q_unbounded, .Sqlite)? == "SELECT * FROM orders ORDER BY id LIMIT 9223372036854775807 OFFSET 100"
+    assert compile_dialect(q_unbounded, .MySql)? == "SELECT * FROM orders ORDER BY id LIMIT 9223372036854775807 OFFSET 100"
+    assert compile_dialect(q_unbounded, .BigQuery)? == "SELECT * FROM orders ORDER BY id LIMIT 9223372036854775807 OFFSET 100"
+    assert compile_dialect(q_unbounded, .Snowflake)? == "SELECT * FROM \"orders\" ORDER BY \"id\" LIMIT 9223372036854775807 OFFSET 100"
+    assert compile_dialect(q_unbounded, .MsSql)? == "SELECT * FROM orders ORDER BY id OFFSET 100 ROWS"
+}
+
+test "f-string CONCAT vs || and text.contains across dialects" {
+    let q: str = "from users | select { full_name = f\"{first_name} {last_name}\" } | filter (first_name | text.contains \"an\")"
+    let pg: str = compile_dialect(q, .Postgres)?
+    assert pg.contains("CONCAT(first_name, ' ', last_name) AS full_name")
+    assert pg.contains("first_name LIKE CONCAT('%', 'an', '%')")
+
+    let sq: str = compile_dialect(q, .Sqlite)?
+    assert sq.contains("first_name || ' ' || last_name AS full_name")
+    assert sq.contains("first_name LIKE '%' || 'an' || '%'")
+
+    let rs: str = compile_dialect(q, .Redshift)?
+    assert rs.contains("first_name || ' ' || last_name AS full_name")
+    assert rs.contains("first_name LIKE '%' || 'an' || '%'")
+}
+
+test "NULLS FIRST and NULLS LAST across native and emulated dialects" {
+    let q: str = "from users | sort nulls:last {-score}"
+    let pg: str = compile_dialect(q, .Postgres)?
+    assert pg == "SELECT * FROM users ORDER BY score DESC NULLS LAST"
+
+    let duck: str = compile_dialect(q, .DuckDb)?
+    assert duck == "SELECT * FROM users ORDER BY score DESC NULLS LAST"
+
+    let mysql: str = compile_dialect(q, .MySql)?
+    assert mysql == "SELECT * FROM users ORDER BY CASE WHEN score IS NULL THEN 1 ELSE 0 END, score DESC"
+
+    let mssql: str = compile_dialect(q, .MsSql)?
+    assert mssql == "SELECT * FROM users ORDER BY CASE WHEN score IS NULL THEN 1 ELSE 0 END, score DESC"
+}
+
+test "column exclusion EXCLUDE vs EXCEPT across DuckDB, Snowflake, and BigQuery" {
+    let q: str = "from tracks | select {!bytes, !composer}"
+    assert compile_dialect(q, .DuckDb)? == "SELECT * EXCLUDE (bytes, composer) FROM tracks"
+    assert compile_dialect(q, .Snowflake)? == "SELECT * EXCLUDE (\"bytes\", \"composer\") FROM \"tracks\""
+    assert compile_dialect(q, .BigQuery)? == "SELECT * EXCEPT (bytes, composer) FROM tracks"
+}
+
+test "arithmetic, division, modulo, regex, math, and text dialect overrides" {
+    let q_arith: str = "from t | select { f = a / b, i = a // b, m = a % b, p = (a | math.pow 2), l = (s | text.length), r = (a | math.round 2) }"
+    let pg: str = compile_dialect(q_arith, .Postgres)?
+    assert pg.contains("a * 1.0 / b AS f")
+    assert pg.contains("TRUNC(a / b) AS i")
+    assert pg.contains("a % b AS m")
+    assert pg.contains("ROUND((a)::numeric, 2) AS r")
+
+    let ansi: str = compile_dialect(q_arith, .Ansi)?
+    assert ansi.contains("a * 1.0 / b AS f")
+
+    let mysql: str = compile_dialect(q_arith, .MySql)?
+    assert mysql.contains("a / b AS f")
+    assert mysql.contains("a DIV b AS i")
+    assert mysql.contains("MOD(a, b) AS m")
+
+    let mssql: str = compile_dialect(q_arith, .MsSql)?
+    assert mssql.contains("POWER(a, 2) AS p")
+    assert mssql.contains("LEN(s) AS l")
+
+    let duck: str = compile_dialect(q_arith, .DuckDb)?
+    assert duck.contains("TRUNC(a / b) AS i")
+    assert duck.contains("LENGTH(s) AS l")
+
+    let sq: str = compile_dialect(q_arith, .Sqlite)?
+    assert sq.contains("CAST(ABS(a * 1.0 / b) AS INTEGER) * SIGN(a) * SIGN(b) AS i")
+    assert sq.contains("LENGTH(s) AS l")
+
+    // Regex across dialects
+    let q_re: str = "from t | filter name ~= \"^abc\""
+    assert compile_dialect(q_re, .Postgres)?.contains("name ~ '^abc'")
+    assert compile_dialect(q_re, .BigQuery)?.contains("REGEXP_CONTAINS(name, '^abc')")
+    assert compile_dialect(q_re, .ClickHouse)?.contains("match(name, '^abc')")
+    assert compile_dialect(q_re, .DuckDb)?.contains("REGEXP_MATCHES(name, '^abc')")
+    assert compile_dialect(q_re, .MySql)?.contains("REGEXP_LIKE(name, '^abc', 'c')")
+    assert compile_dialect(q_re, .Sqlite)?.contains("name REGEXP '^abc'")
+    let mssql_re: Result<str, PrqlError> = try compile_dialect(q_re, .MsSql)
+    assert mssql_re.is_err()
+}
+
+test "date, timestamp, interval literals and date module functions across dialects" {
+    let q_dates: str = "from events | filter created_at >= @2024-01-15T10:30:00Z && day >= @2024-01-01 | derive next_week = day + 7days"
+    let pg: str = compile_dialect(q_dates, .Postgres)?
+    assert pg.contains("TIMESTAMPTZ '2024-01-15T10:30:00Z'")
+    assert pg.contains("DATE '2024-01-01'")
+    assert pg.contains("INTERVAL '7 DAY'")
+
+    let sq: str = compile_dialect(q_dates, .Sqlite)?
+    assert sq.contains("DATETIME('2024-01-15T10:30:00Z')")
+    assert sq.contains("DATE('2024-01-01')")
+    assert sq.contains("DATETIME(day, '+7 days')")
+
+    let mssql: str = compile_dialect(q_dates, .MsSql)?
+    assert mssql.contains("CAST('2024-01-15T10:30:00Z' AS DATETIMEOFFSET)")
+    assert mssql.contains("CAST('2024-01-01' AS DATE)")
+    assert mssql.contains("DATEADD(day, 7, day)")
+
+    let rs: str = compile_dialect(q_dates, .Redshift)?
+    assert rs.contains("INTERVAL '7' DAY")
+
+    // `date.trunc`, `date.diff`, `date.now`, `date.to_text`
+    let q_df: str = "from e | select { d = (ts | date.trunc \"day\"), n = date.now, fmt = (ts | date.to_text \"%Y-%m-%d\") }"
+    assert compile_dialect(q_df, .Postgres)?.contains("DATE_TRUNC('day', ts)")
+    assert compile_dialect(q_df, .Postgres)?.contains("TO_CHAR(ts, 'YYYY-MM-DD')")
+    assert compile_dialect(q_df, .BigQuery)?.contains("DATE_TRUNC(ts, DAY)")
+    assert compile_dialect(q_df, .BigQuery)?.contains("CURRENT_TIMESTAMP()")
+    assert compile_dialect(q_df, .BigQuery)?.contains("FORMAT_TIMESTAMP('%Y-%m-%d', CAST(ts AS TIMESTAMP))")
+    assert compile_dialect(q_df, .MsSql)?.contains("DATETRUNC(day, ts)")
+    assert compile_dialect(q_df, .MsSql)?.contains("FORMAT(ts, 'yyyy-MM-dd')")
+    assert compile_dialect(q_df, .DuckDb)?.contains("strftime(ts, '%Y-%m-%d')")
+    assert compile_dialect(q_df, .ClickHouse)?.contains("formatDateTimeInJodaSyntax(ts, 'yyyy-MM-dd')")
+
+    let q_diff: str = "from e | select { d = date.diff day start_at end_at }"
+    assert compile_dialect(q_diff, .BigQuery)?.contains("DATE_DIFF(end_at, start_at, day)")
+    assert compile_dialect(q_diff, .MySql)?.contains("TIMESTAMPDIFF(day, start_at, end_at)")
+    assert compile_dialect(q_diff, .DuckDb)?.contains("datediff('day', start_at, end_at)")
+}
+
+test "query header target, formatted output, signature comment, and Snowflake window ORDER BY" {
+    let q_hdr: str = "prql target:sql.mysql\nfrom `order` | take 5"
+    let sql_hdr: str = compile(q_hdr)?
+    assert sql_hdr == "SELECT\n  *\nFROM\n  `order`\nLIMIT\n  5\n"
+
+    let sql_sig: str = compile_with(q_hdr, Options.default().with_signature(true))?
+    assert sql_sig.contains("-- Generated by PRQL compiler version:0.1.0 target:sql.mysql (https://prql-lang.org)")
+
+    // Snowflake requires ORDER BY inside window functions
+    let q_sf: str = "from t | derive { rn = row_number this }"
+    let sql_sf: str = compile_dialect(q_sf, .Snowflake)?
+    assert sql_sf.contains("ROW_NUMBER() OVER (ORDER BY 1) AS \"rn\"")
+
+    // DuckDB vs ClickHouse `read_csv` / `read_parquet` / `read_json`
+    let q_csv: str = "from (read_csv \"data.csv\") | take 3"
+    assert compile_dialect(q_csv, .DuckDb)? == "SELECT * FROM read_csv_auto('data.csv') LIMIT 3"
+    assert compile_dialect(q_csv, .ClickHouse)? == "SELECT * FROM file('data.csv', 'CSV') LIMIT 3"
+
+    let q_pq: str = "from (read_parquet \"events.parquet\") | take 2"
+    assert compile_dialect(q_pq, .DuckDb)? == "SELECT * FROM read_parquet('events.parquet') LIMIT 2"
+    assert compile_dialect(q_pq, .ClickHouse)? == "SELECT * FROM file('events.parquet', 'Parquet') LIMIT 2"
+
+    let q_js: str = "from (read_json \"logs.json\") | take 2"
+    assert compile_dialect(q_js, .DuckDb)? == "SELECT * FROM read_json_auto('logs.json') LIMIT 2"
+    assert compile_dialect(q_js, .ClickHouse)? == "SELECT * FROM file('logs.json', 'Json') LIMIT 2"
+}
