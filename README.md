@@ -1,5 +1,7 @@
 # `prql` — Pipelined Relational Query Language Compiler for Blood
 
+[![BloodPkg](https://bloodpkg.org/badge/blood-libs/prql.svg)](https://bloodpkg.org/pkg/blood-libs/prql/)
+
 Pure-Blood compiler for **PRQL 0.13+** (Pipelined Relational Query Language) targeting 11 SQL dialects.
 
 - **100% Pure Blood (`v0.0.26`):** `caps: []`, zero `unsafe`, zero external dependencies (only `std`).
