@@ -1,0 +1,29 @@
+# prql (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) PRQL (Pipelined Relational Query Language) parser, resolver, and multi-dialect SQL compiler (Postgres, SQLite, MySQL, DuckDB, BigQuery, Snowflake, MsSql)
+
+- Version: v0.1.0
+- Package name: prql
+- Install: `blood pkg add github:Blood-Libs/prql@v0.1.0`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/prql
+- Docs: https://blood-libs.github.io/prql/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.818 ms vs Rust 43.25 ms (52.84x Rust/Blood)
+- WASM32: Blood 1.678 ms (Rust N/A freestanding)
+- Native ELF: Blood 673.2 KiB vs Rust 7472.0 KiB (-91%)
+- Peak RSS: Blood 2384 KiB vs Rust 9296 KiB (-74%)
+
+## Modules (8 source files, 9311 LOC, 9 pub fn)
+- `ast.blood` (764 LOC, 1 pub fn, 17 pub types)
+- `error.blood` (158 LOC, 1 pub fn, 4 pub types)
+- `lexer.blood` (1003 LOC, 1 pub fn, 2 pub types)
+- `parser.blood` (1193 LOC, 1 pub fn, 1 pub types)
+- `prql.blood` (20 LOC, 2 pub fn, 1 pub types)
+- `resolve.blood` (3132 LOC, 2 pub fn, 1 pub types)
+- `rq.blood` (311 LOC, 0 pub fn, 21 pub types)
+- `sql.blood` (1911 LOC, 1 pub fn, 0 pub types)
